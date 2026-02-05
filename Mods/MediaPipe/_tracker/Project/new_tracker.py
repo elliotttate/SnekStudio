@@ -5,26 +5,21 @@ from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 import cv2
 import time
-import json
 import threading
 import numpy
 
 import kiri_math
-# FIXME: Just use kiri_math.lerp everywhere instead of this.
-from kiri_math import lerp
 
-import socket
 import os
 import sys
 
-import psutil
 
-import random
 import argparse
 import re
 import gc
 
 import traceback
+import tracking_shared
 
 class MediaPipeTracker:
 
@@ -42,14 +37,11 @@ class MediaPipeTracker:
         self.frames_queued_mutex = threading.Lock()
         self.should_quit_threads = False
 
-        # Open the socket immediately so we can start sending error
-        # and status stuff to the hosting application.
-        self._udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-
-        # FIXME: Make this editable.
-        self.minimum_frame_time = 0.016
-
-        self.udp_port_number = 7098
+        # Base capture polling interval (updated when interval settings change).
+        self.minimum_frame_time = 0.008
+        self.max_in_flight_face = 1
+        self.max_in_flight_hands = 1
+        self.in_flight_timeout_ms = 1000
 
         self.video_device_index = -1
         self.video_device_capture = None
@@ -85,20 +77,54 @@ class MediaPipeTracker:
         # of how behind the hand tracker is.
         self._last_hand_result_timestamp = (time.time() * 1000)
         self._last_hand_detect_timestamp = (time.time() * 1000)
+        self._last_face_result_timestamp = (time.time() * 1000)
+        self._last_face_detect_timestamp = (time.time() * 1000)
 
         # Higher = takes longer to establish confidence, but takes
         # longer to start tracking. A bit better at filtering out
         # the bad stuff, though.
         # FIXME: Make settable.
-        self.confidence_time_threshold = 1.0
+        self.confidence_time_threshold = 0.0
 
         # Time to wait before registering hands after we detected that
         # the number of hands has changed.
-        self.time_since_hand_count_changed_threshold = 1.0
+        self.time_since_hand_count_changed_threshold = 0.0
 
         self.hand_position_scale = numpy.array([7.0, 7.0, 3.5])
         self.hand_position_offset = numpy.array([0.0, -0.14, 0.0])
         self.hand_to_head_scale = 2.0
+
+        # Performance settings.
+        self.use_gpu_delegate = True
+        self.hand_input_scale = 1.0
+        self.min_face_interval_ms = 33
+        self.min_hand_interval_ms = 8
+        self.enable_hand_tracking = True
+
+        # Hand detector confidence thresholds.
+        self.hand_detection_confidence = 0.40
+        self.hand_tracking_confidence = 0.50
+        self.hand_presence_confidence = 0.35
+
+        # Shared memory buffer (writer).
+        self.shared_buffer = None
+        self.shared_buffer_path = ""
+        self._reinit_requested = False
+        self._recompute_minimum_frame_time()
+
+    def _recompute_minimum_frame_time(self):
+        frame_intervals = []
+        if self.min_face_interval_ms > 0:
+            frame_intervals.append(float(self.min_face_interval_ms) / 1000.0)
+        if self.min_hand_interval_ms > 0:
+            frame_intervals.append(float(self.min_hand_interval_ms) / 1000.0)
+
+        if len(frame_intervals) == 0:
+            # No rate limiting requested. Keep a small sleep to avoid a busy loop.
+            self.minimum_frame_time = 0.004
+            return
+
+        self.minimum_frame_time = max(0.004, min(frame_intervals))
 
     def _close_video_device(self):
 
@@ -120,12 +146,19 @@ class MediaPipeTracker:
             # Try opening it!
             self._write_log("Opening a video device!")
 
-            self.video_device_capture = cv2.VideoCapture(int(self.video_device_index))
+            backend = None
+            if sys.platform == "darwin":
+                backend = getattr(cv2, "CAP_AVFOUNDATION", None)
+            if backend is not None:
+                self.video_device_capture = cv2.VideoCapture(int(self.video_device_index), backend)
+            else:
+                self.video_device_capture = cv2.VideoCapture(int(self.video_device_index))
 
             # Enforce low-res capture for performance reasons.
             try:
                 self.video_device_capture.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
                 self.video_device_capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+                self.video_device_capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             except Exception as e:
                 # Failed? Whatever. Just use the resolution it's stuck with.
                 pass
@@ -136,7 +169,8 @@ class MediaPipeTracker:
                 self.video_device_capture = None
                 error_string = "Failed to open video device: %s" % str(self.video_device_index)
                 self._write_log(error_string)
-                self._send_error_packet(error_string)
+                if self.shared_buffer:
+                    self.shared_buffer.set_error(error_string)
 
     def _init_mediapipe(self):
 
@@ -155,8 +189,22 @@ class MediaPipeTracker:
         # pose_landmarker_path = os.path.join(asset_path, "pose_landmarker.task")
         hand_landmarker_path = os.path.join(asset_path, "hand_landmarker.task")
 
+        gpu_delegate_failed = False
+        def make_base_options(model_path):
+            nonlocal gpu_delegate_failed
+            if self.use_gpu_delegate:
+                try:
+                    return BaseOptions(
+                        model_asset_path = model_path,
+                        delegate = BaseOptions.Delegate.GPU)
+                except Exception as e:
+                    if not gpu_delegate_failed:
+                        self._write_log("GPU delegate unavailable, falling back to CPU: " + str(e))
+                        gpu_delegate_failed = True
+            return BaseOptions(model_asset_path = model_path)
+
         options = mediapipe.tasks.vision.FaceLandmarkerOptions(
-            base_options = BaseOptions(model_asset_path = face_landmarker_path),
+            base_options = make_base_options(face_landmarker_path),
             running_mode = VisionRunningMode.LIVE_STREAM,
             output_face_blendshapes = True,
             output_facial_transformation_matrixes = True,
@@ -170,15 +218,13 @@ class MediaPipeTracker:
         #     result_callback = self._handle_result_pose)
 
         options_hands = mediapipe.tasks.vision.HandLandmarkerOptions(
-            base_options = BaseOptions(model_asset_path = hand_landmarker_path),
+            base_options = make_base_options(hand_landmarker_path),
             running_mode = VisionRunningMode.LIVE_STREAM,
             num_hands = 2,
 
-            # FIXME: Make these adjustable.
-            # Were working in the 4.1 version.
-            min_hand_detection_confidence = 0.75,
-            min_tracking_confidence = 0.75,
-            min_hand_presence_confidence = 0.9,
+            min_hand_detection_confidence = self.hand_detection_confidence,
+            min_tracking_confidence = self.hand_tracking_confidence,
+            min_hand_presence_confidence = self.hand_presence_confidence,
 
             result_callback = self._handle_result_hands)
 
@@ -202,31 +248,18 @@ class MediaPipeTracker:
             # Concerning...
             pass
         try:
-            self._send_status_packet(" ".join(str(s) for s in args))
+            if self.shared_buffer:
+                self.shared_buffer.set_status(" ".join(str(s) for s in args))
         except Exception as e:
             pass
-
-    def _send_status_packet(self, status_str):
-
-        output_data = {
-            "status" : status_str
-        };
-        output_data_json = json.dumps(output_data, indent=4).encode("utf-8")
-        self._udp_socket.sendto(output_data_json, ("127.0.0.1", self.udp_port_number))
-
-    def _send_error_packet(self, error_string):
-
-        output_data = {
-            "error" : error_string
-        };
-        output_data_json = json.dumps(output_data, indent=4).encode("utf-8")
-        self._udp_socket.sendto(output_data_json, ("127.0.0.1", self.udp_port_number))
 
     # Create a face landmarker instance with the live stream mode:
     def _handle_result_face(
             self,
             result: mediapipe.tasks.vision.FaceLandmarkerResult,
             output_image: mediapipe.Image, timestamp_ms: int):
+
+        self._last_face_result_timestamp = timestamp_ms
 
         for transform in result.facial_transformation_matrixes:
             self.time_since_last_face_detection = 0.0
@@ -243,7 +276,7 @@ class MediaPipeTracker:
                 self.last_blendshapes[shape.category_name] = shape.score # normalized
 
         with self.frames_queued_mutex:
-            self.frames_queued_face -= 1
+            self.frames_queued_face = max(0, self.frames_queued_face - 1)
 
     # FIXME: If we ever come back to it, finish this.
     def _handle_result_pose(
@@ -262,7 +295,7 @@ class MediaPipeTracker:
         # return
 
         with self.frames_queued_mutex:
-            self.frames_queued_hands -= 1
+            self.frames_queued_hands = max(0, self.frames_queued_hands - 1)
 
         # Check if hand count changed. Pause tracking for a moment if we
         # did.
@@ -343,49 +376,56 @@ class MediaPipeTracker:
                 self.hand_position_scale,
                 self.hand_position_offset)
 
-            # Decide handedness
+            # Decide handedness.
             handedness_decided = ""
+            used_handedness_fallback = False
+            handedness_score = 0.0
+            min_confidence_threshold = 0.55
             if len(handedness) > 0:
-
                 if len(handedness) > 1:
                     assert(handedness[0].score > handedness[1].score)
 
-                # FIXME: Hands appear to be swapped. That is, it's the
-                # *camera's* right and left.
+                handedness_score = float(handedness[0].score)
 
-                # FIXME: Make this configurable!
-                min_confidence_threshold = 0.85 #0.98: # Was .85
-
-                if handedness[0].score >= min_confidence_threshold:
-
-                    # Trust the handedness from the API.
+                # Trust MediaPipe handedness when confidence is high enough.
+                if handedness_score >= min_confidence_threshold:
                     if handedness[0].category_name == "Right":
                         handedness_decided = "right"
-
                     elif handedness[0].category_name == "Left":
                         handedness_decided = "left"
 
-                    if len(handedness_decided):
-                        # FIXME: Use actual time? Maybe frame counting is better.
-                        self.last_hand_data[handedness_decided.lower()]["position_confidence_time"] += handedness[0].score
-
+            if len(handedness_decided) == 0:
+                used_handedness_fallback = True
+                # Low confidence during fast motion is common. Fallback to
+                # whichever tracked hand was closest to this frame's position.
+                var_left_dist = numpy.linalg.norm(
+                    self.last_hand_data["left"]["position"] - hand_viewspace_origin)
+                var_right_dist = numpy.linalg.norm(
+                    self.last_hand_data["right"]["position"] - hand_viewspace_origin)
+                if var_left_dist <= var_right_dist:
+                    handedness_decided = "left"
                 else:
+                    handedness_decided = "right"
 
-                    # Just reset confidence for whatever we think
-                    # there's a chance that this is.
-                    self.last_hand_data[handedness[0].category_name.lower()][
-                        "position_confidence_time"] = 0.0
+                # Avoid assigning both detections to the same side in one frame.
+                if hands_seen[handedness_decided]:
+                    if handedness_decided == "left":
+                        handedness_decided = "right"
+                    else:
+                        handedness_decided = "left"
 
-                    if self.debug_try_closest_hand_when_confidence_low:
-                        # Don't trust the handedness from the API. Instead
-                        # just find which hand was closest last frame.
-                        if numpy.linalg.norm(self.last_hand_data["left"]["position"] - hand_viewspace_origin) < \
-                           numpy.linalg.norm(self.last_hand_data["right"]["position"] - hand_viewspace_origin):
-                            handedness_decided = "left"
-                        else:
-                            handedness_decided = "right"
+            if handedness_decided in hands_seen:
+                hands_seen[handedness_decided] = True
 
-            hands_seen[handedness_decided] = True
+                # Low-confidence fast-motion frames still contribute enough
+                # confidence to keep tracking responsive.
+                confidence_increment = max(handedness_score, 0.25)
+                if used_handedness_fallback:
+                    confidence_increment = max(confidence_increment, 0.35)
+                if handedness_score < min_confidence_threshold:
+                    confidence_increment *= 0.6
+                self.last_hand_data[handedness_decided][
+                    "position_confidence_time"] += confidence_increment
 
             # Flip some axes for different hands, because the thumb is
             # facing the opposite direction on the left hand, but we
@@ -419,33 +459,24 @@ class MediaPipeTracker:
                     mat_hand_rotation.dot(local_pos))
 
             # Set outputs.
-            if len(handedness) > 0:
+            if len(handedness_decided):
 
-                # FIXME: Make settable.
-                smoothness = 1.0
+                hand_to_change = self.last_hand_data[handedness_decided]
+                if hand_to_change["position_confidence_time"] >= self.confidence_time_threshold:
+                    hand_to_change["position"] = hand_viewspace_origin
 
-                if len(handedness_decided):
+                    # Handedness confidence often tanks when the hand moves away
+                    # from face center. Keep a floor for fallback-assigned hands
+                    # so Godot does not drop otherwise valid tracking updates.
+                    output_tracking_score = handedness_score
+                    if used_handedness_fallback:
+                        output_tracking_score = max(output_tracking_score, 0.35)
+                    else:
+                        output_tracking_score = max(output_tracking_score, 0.35)
 
-                    hand_to_change = self.last_hand_data[handedness_decided]
-                    if hand_to_change["position_confidence_time"] >= self.confidence_time_threshold:
-
-                        # # FIXME: Re-enable this, but make it settable how much effect it has.
-                        # # Smooth out the depth value to reduce noise.
-                        # last_hand_position_smooth_z = \
-                        #     self.last_hand_data["right"]["position"][2] * 0.8 + hand_viewspace_origin[2] * 0.2
-                        # hand_viewspace_origin[2] = last_hand_position_smooth_z
-
-                        hand_to_change["position"] = \
-                            lerp(
-                                hand_viewspace_origin,
-                                hand_to_change["position"],
-                                handedness[0].score / smoothness)
-
-                        hand_to_change["position"] = hand_viewspace_origin
-
-                        hand_to_change["position_confidence"] = handedness[0].score
-                        hand_to_change["rotation_matrix"] = mat_hand_rotation
-                        hand_to_change["landmarks"] = output_hand_landmarks
+                    hand_to_change["position_confidence"] = output_tracking_score
+                    hand_to_change["rotation_matrix"] = mat_hand_rotation
+                    hand_to_change["landmarks"] = output_hand_landmarks
 
         # Reset any hand that we haven't seen this frame.
         for hand in hands_seen.keys():
@@ -462,7 +493,16 @@ class MediaPipeTracker:
             self._write_log("locking mutex before init mediapipe")
             with self.the_big_ugly_mutex:
 
+                if not self.shared_buffer:
+                    try:
+                        tmp_path = os.path.join("/tmp", "snekstudio_tracking_shm.bin")
+                        self.shared_buffer = tracking_shared.SharedTrackingRingBufferWriter(tmp_path)
+                        self.shared_buffer_path = tmp_path
+                    except Exception as e:
+                        self._write_log("Failed to open default shared buffer: " + str(e))
+
                 self._init_mediapipe()
+                self._reinit_requested = False
 
                 self._write_log("Initializing MediaPipe")
 
@@ -492,10 +532,16 @@ class MediaPipeTracker:
             # We'll send this when we're panicking from too many frames queued, as
             # a last-ditch attempt to un-clog the queue before we get a deadlock
             # thanks to the MediaPipe bug.
-            blank_image_cv2 = numpy.zeros((1,1,3), dtype=numpy.uint8)
-            blank_image_mp = mediapipe.Image(
-                mediapipe.ImageFormat.SRGB,
-                data=blank_image_cv2)
+            if sys.platform == "darwin":
+                blank_image_cv2 = numpy.zeros((1,1,4), dtype=numpy.uint8)
+                blank_image_mp = mediapipe.Image(
+                    mediapipe.ImageFormat.SRGBA,
+                    data=blank_image_cv2)
+            else:
+                blank_image_cv2 = numpy.zeros((1,1,3), dtype=numpy.uint8)
+                blank_image_mp = mediapipe.Image(
+                    mediapipe.ImageFormat.SRGB,
+                    data=blank_image_cv2)
 
             # Main capturing loop.
             last_frame_time = 0
@@ -518,6 +564,11 @@ class MediaPipeTracker:
 
                 with self.the_big_ugly_mutex:
 
+                    if self._reinit_requested:
+                        self._write_log("Reinitializing MediaPipe...")
+                        self._init_mediapipe()
+                        self._reinit_requested = False
+
                     last_frame_time = time.time()
                     last_timestamp_used = int(time.time() * 1000)
 
@@ -534,12 +585,47 @@ class MediaPipeTracker:
 
                         # Convert image to MediaPipe.
                         image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+                        hand_image = image
+                        if self.hand_input_scale != 1.0:
+                            try:
+                                scale = float(self.hand_input_scale)
+                                if scale < 0.25:
+                                    scale = 0.25
+                                if scale > 1.0:
+                                    scale = 1.0
+                                if scale != 1.0:
+                                    new_w = max(2, int(image.shape[1] * scale))
+                                    new_h = max(2, int(image.shape[0] * scale))
+                                    hand_image = cv2.resize(
+                                        image, (new_w, new_h),
+                                        interpolation=cv2.INTER_AREA)
+                            except Exception as e:
+                                hand_image = image
                         # FIXME: Find out why we do this. I think it was
                         # mentioned in the MediaPipe tutorial.
                         image.flags.writeable = False
-                        mp_image = mediapipe.Image(
-                            image_format=mediapipe.ImageFormat.SRGB,
-                            data=image)
+                        hand_image.flags.writeable = False
+
+                        # On macOS, MediaPipe's internal Metal GPU pipeline
+                        # crashes with SRGB (3-channel) images because the
+                        # CVPixelBuffer conversion only supports SRGBA
+                        # (4-channel). Convert to RGBA to avoid the crash.
+                        if sys.platform == "darwin":
+                            image_for_mp = cv2.cvtColor(image, cv2.COLOR_RGB2RGBA)
+                            hand_image_for_mp = cv2.cvtColor(hand_image, cv2.COLOR_RGB2RGBA)
+                            mp_image_face = mediapipe.Image(
+                                image_format=mediapipe.ImageFormat.SRGBA,
+                                data=image_for_mp)
+                            mp_image_hands = mediapipe.Image(
+                                image_format=mediapipe.ImageFormat.SRGBA,
+                                data=hand_image_for_mp)
+                        else:
+                            mp_image_face = mediapipe.Image(
+                                image_format=mediapipe.ImageFormat.SRGB,
+                                data=image)
+                            mp_image_hands = mediapipe.Image(
+                                image_format=mediapipe.ImageFormat.SRGB,
+                                data=hand_image)
 
                         # Generate a timestamp to feed into the MediaPipe
                         # system. If we're still somehow inside the same
@@ -549,59 +635,62 @@ class MediaPipeTracker:
                         if this_time <= last_timestamp_used:
                             continue
 
-                        # Check to see if we have too many face tracking
-                        # frames queued.
-                        need_reset = False
-                        with self.frames_queued_mutex:
-                            if self.frames_queued_face > 5:
-                                need_reset = True
-                            else:
-                                self.frames_queued_face += 1
-
                         # This will get reset immediately if we detect
                         # a face. Otherwise it'll be how many frames
                         # since the last face detection.
                         self.time_since_last_face_detection += 1.0
 
-                        # Reset if we have too face frames queued. Avoid a
-                        # deadlock.
-                        if need_reset:
-                            # Deadlock-avoidance.
-                            self.landmarker._runner.restart()
-                            self.frames_queued_face = 0
-                        else:
-                            self.landmarker.detect_async(mp_image, this_time)
+                        # Face: keep at most one in-flight frame and enforce interval.
+                        face_in_flight = False
+                        with self.frames_queued_mutex:
+                            face_in_flight = self.frames_queued_face >= self.max_in_flight_face
+
+                        var_face_interval_ok = (this_time - self._last_face_detect_timestamp) >= self.min_face_interval_ms
+
+                        if not var_face_interval_ok:
+                            face_in_flight = True
+
+                        if face_in_flight:
+                            if this_time - self._last_face_detect_timestamp > self.in_flight_timeout_ms:
+                                self._write_log("Face landmarker timeout, restarting.")
+                                try:
+                                    self.landmarker._runner.restart()
+                                except Exception as e:
+                                    pass
+                                with self.frames_queued_mutex:
+                                    self.frames_queued_face = 0
+                        elif var_face_interval_ok:
+                            with self.frames_queued_mutex:
+                                self.frames_queued_face += 1
+                            self._last_face_detect_timestamp = this_time
+                            self.landmarker.detect_async(mp_image_face, this_time)
 
                         # Hands
 
-                        # If the last result we got back was too much time
-                        # since the last one we queued up, then wait until
-                        # some amount of time (which we guess in the most
-                        # convoluted way possible) has passed.
-                        #
-                        # FIXME: Make this less stupid. Make it make
-                        # sense. Then apply it to the face tracking.
-                        hand_landmarker_time_skew = self._last_hand_detect_timestamp - self._last_hand_result_timestamp
-                        if hand_landmarker_time_skew > 50: # FIXME: Make configurable (milliseconds)
-                            self._last_hand_result_timestamp += this_time - self._last_hand_detect_timestamp
-                        else:
-                            # Check to see if we have too many hand tracking
-                            # frames queued.
-                            need_reset = False
-                            with self.frames_queued_mutex:
-                                if self.frames_queued_face > 5:
-                                    need_reset = True
-                                else:
-                                    self.frames_queued_hands += 1
+                        # Hands: keep at most one in-flight frame and enforce interval.
+                        hands_in_flight = False
+                        with self.frames_queued_mutex:
+                            hands_in_flight = self.frames_queued_hands >= self.max_in_flight_hands
 
-                            # If we do have too many frames queued, just reset
-                            # the tracker to avoid a deadlock.
-                            if need_reset:
-                                self.landmarker_hands._runner.restart()
-                                self.frames_queued_hands = 0
-                            else:
-                                self.landmarker_hands.detect_async(mp_image, this_time)
-                                self._last_hand_detect_timestamp = this_time
+                        var_hand_interval_ok = (this_time - self._last_hand_detect_timestamp) >= self.min_hand_interval_ms
+
+                        if not var_hand_interval_ok:
+                            hands_in_flight = True
+
+                        if hands_in_flight:
+                            if this_time - self._last_hand_detect_timestamp > self.in_flight_timeout_ms:
+                                self._write_log("Hand landmarker timeout, restarting.")
+                                try:
+                                    self.landmarker_hands._runner.restart()
+                                except Exception as e:
+                                    pass
+                                with self.frames_queued_mutex:
+                                    self.frames_queued_hands = 0
+                        elif var_hand_interval_ok and self.enable_hand_tracking:
+                            with self.frames_queued_mutex:
+                                self.frames_queued_hands += 1
+                            self.landmarker_hands.detect_async(mp_image_hands, this_time)
+                            self._last_hand_detect_timestamp = this_time
 
                         # Track the last timestamp because we have to keep
                         # these monotonically increasing and we can't send
@@ -610,6 +699,12 @@ class MediaPipeTracker:
 
                         # Generate the dictionary we're going to send back
                         # to SnekStudio.
+                        if not self.enable_hand_tracking:
+                            self.last_hand_data["left"]["position_confidence"] = 0.0
+                            self.last_hand_data["right"]["position_confidence"] = 0.0
+                            self.last_hand_data["left"]["landmarks"] = []
+                            self.last_hand_data["right"]["landmarks"] = []
+
                         output_data = {
                             "hand_left_origin" :
                                 self.last_hand_data["left"]["position"].tolist(),
@@ -642,17 +737,15 @@ class MediaPipeTracker:
                         output_data["hand_landmarks_left"] = output_landmarks_left
                         output_data["hand_landmarks_right"] = output_landmarks_right
 
-                        output_data_json = json.dumps(output_data, indent=4).encode("utf-8")
-
                         with self.frames_queued_mutex:
                             status_packet_str = "Tracking data sending. (Queue: %2d hand, %2d face)" % (self.frames_queued_hands, self.frames_queued_face)
 
                         # FIXME: This is too spammy.
                         # self._write_log(status_packet_str)
 
-                        # Output the packet.
-                        if self.video_device_capture:
-                            self._udp_socket.sendto(output_data_json, ("127.0.0.1", self.udp_port_number))
+                        # Output the frame to shared buffer.
+                        if self.shared_buffer:
+                            self.shared_buffer.write_frame(output_data)
 
             self._write_log("Quitting")
 
@@ -661,6 +754,11 @@ class MediaPipeTracker:
             exception_string_generator = traceback.TracebackException.from_exception(e)
             exception_string = "".join(exception_string_generator.format())
             self._write_log(exception_string)
+            if self.shared_buffer:
+                try:
+                    self.shared_buffer.set_error(exception_string)
+                except Exception as e2:
+                    pass
 
     def start_tracker(self):
 
@@ -691,26 +789,46 @@ class MediaPipeTracker:
     # FIXME: Merge into update_settings.
     def set_video_device_number(self, new_number):
 
+        if sys.platform == "darwin":
+            try:
+                if int(new_number) >= 1000:
+                    new_number = int(new_number) % 100
+            except Exception:
+                pass
+
         if self.video_device_index != new_number:
             with self.the_big_ugly_mutex:
                 self.video_device_index = new_number
             self._close_video_device()
             self._open_video_device()
 
-    # FIXME: Merge into update_settings.
-    def set_udp_port_number(self, new_number):
+    # Set shared memory path (ring buffer file).
+    def set_shared_memory_path(self, new_path):
         with self.the_big_ugly_mutex:
-            self.udp_port_number = new_number
+            self.shared_buffer_path = new_path
+            try:
+                if self.shared_buffer:
+                    self.shared_buffer.close()
+                self.shared_buffer = tracking_shared.SharedTrackingRingBufferWriter(new_path)
+            except Exception as e:
+                self.shared_buffer = None
+                self._write_log("Failed to open shared buffer: " + str(e))
 
     # FIXME: Merge into update_settings.
     def set_hand_confidence_time_threshold(self, new_number):
         with self.the_big_ugly_mutex:
-            self.confidence_time_threshold = new_number
+            try:
+                self.confidence_time_threshold = max(0.0, float(new_number))
+            except Exception:
+                pass
 
     # FIXME: Merge into update_settings.
     def set_hand_count_change_time_threshold(self, new_number):
         with self.the_big_ugly_mutex:
-            self.time_since_hand_count_changed_threshold = new_number
+            try:
+                self.time_since_hand_count_changed_threshold = max(0.0, float(new_number))
+            except Exception:
+                pass
 
     def update_settings(self, new_settings_dict):
 
@@ -720,6 +838,34 @@ class MediaPipeTracker:
             self.hand_position_offset = new_settings_dict["hand_position_offset"]
         if "hand_to_head_scale" in new_settings_dict:
             self.hand_to_head_scale = new_settings_dict["hand_to_head_scale"]
+        if "use_gpu_delegate" in new_settings_dict:
+            new_use_gpu_delegate = bool(new_settings_dict["use_gpu_delegate"])
+            if new_use_gpu_delegate != self.use_gpu_delegate:
+                self.use_gpu_delegate = new_use_gpu_delegate
+                self._reinit_requested = True
+        if "hand_input_scale" in new_settings_dict:
+            try:
+                scale = float(new_settings_dict["hand_input_scale"])
+                if scale < 0.25:
+                    scale = 0.25
+                if scale > 1.0:
+                    scale = 1.0
+                self.hand_input_scale = scale
+            except Exception as e:
+                pass
+        if "min_face_interval_ms" in new_settings_dict:
+            try:
+                self.min_face_interval_ms = max(0, int(new_settings_dict["min_face_interval_ms"]))
+            except Exception as e:
+                pass
+        if "min_hand_interval_ms" in new_settings_dict:
+            try:
+                self.min_hand_interval_ms = max(0, int(new_settings_dict["min_hand_interval_ms"]))
+            except Exception as e:
+                pass
+        self._recompute_minimum_frame_time()
+        if "enable_hand_tracking" in new_settings_dict:
+            self.enable_hand_tracking = bool(new_settings_dict["enable_hand_tracking"])
 
     def _shutdown_mediapipe(self):
 
@@ -768,9 +914,9 @@ def set_video_device_number(new_number):
     mediapipe_controller.set_video_device_number(new_number)
 
 # FIXME: Merge into update_settings.
-def set_udp_port_number(new_number):
+def set_shared_memory_path(new_path):
     global mediapipe_controller
-    mediapipe_controller.set_udp_port_number(new_number)
+    mediapipe_controller.set_shared_memory_path(new_path)
 
 # FIXME: Merge into update_settings.
 def set_hand_confidence_time_threshold(new_number):
@@ -796,6 +942,8 @@ def enumerate_camera_devices():
     # Having issues with GSTREAMER sources, so let's just use V4L only.
     if sys.platform == "linux":
         capture_api_preference = cv2.CAP_V4L2
+    elif sys.platform == "darwin":
+        capture_api_preference = getattr(cv2, "CAP_AVFOUNDATION", cv2.CAP_ANY)
 
     # On Linux, we sometimes see stuff showing up as just "video#", so
     # let's at least try to correlate paths and IDs from

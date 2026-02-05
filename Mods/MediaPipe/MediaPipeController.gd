@@ -1,10 +1,13 @@
 extends Mod_Base
 class_name Mod_MediaPipeController
 
-# Tracker process state and UDP connection info.
-var udp_server = null
-@export var udp_port_base : int = 7098
-var _udp_port = udp_port_base # This will change dynamically based on port availability.
+# Tracker process state.
+var shared_buffer_face : SharedTrackingBuffer = null
+var shared_buffer_hands : SharedTrackingBuffer = null
+var shared_memory_path_face : String = ""
+var shared_memory_path_hands : String = ""
+var native_tracker_pid : int = -1
+var _using_native_hands : bool = false
 
 # NEW tracker stuff.
 var tracker_python_process : KiriPythonWrapperInstance = null
@@ -35,6 +38,13 @@ var blend_to_rest_speed = 4.5
 @export var arm_reset_time : float = 0.5
 @export var arm_reset_speed : float = 0.1
 @export var hand_tracking_enabed : bool = true
+@export var prioritize_hand_latency : bool = true
+@export var use_gpu_delegate : bool = true
+@export var hand_input_scale : float = 1.0
+@export var min_face_interval_ms : int = 33
+@export var min_hand_interval_ms : int = 8
+@export var prefer_native_hands : bool = true
+@export var native_hands_binary_path : String = "res://NativeTrackers/MediaPipeMetalTracker/bin/SnekMediaPipeMetalTracker"
 
 var video_device = Array() # It's an array that we only ever put one thing in.
 
@@ -54,6 +64,7 @@ var _devices_by_list_entry = {}
 var _devices_list = []
 
 var functions_blendshapes = preload("MediaPipeController_BlendShapes.gd")
+var shared_buffer_class = preload("SharedTrackingBuffer.gd")
 
 # FIXME: Make key for this configurable.
 var tracking_pause = false
@@ -61,15 +72,37 @@ var tracking_pause = false
 var head_rotation_smoothing : float = 2.0
 var head_position_smoothing : float = 2.0
 
-var hand_confidence_time_threshold = 1.0
-var hand_count_change_time_threshold = 1.0
+var hand_confidence_time_threshold = 0.0
+var hand_count_change_time_threshold = 0.0
 
-var hand_rotation_smoothing : float = 2.0
-var hand_position_smoothing : float = 4.0
+var hand_rotation_smoothing : float = 1.0
+var hand_position_smoothing : float = 1.0
 
 var hand_position_scale : Vector3 = Vector3(7.0, 7.0, 3.5)
 var hand_position_offset : Vector3 = Vector3(0.0, -0.14, 0.0)
 var hand_to_head_scale : float = 2.0
+var hand_visibility_warmup_time : float = 0.0
+
+var model_origin_offset : Vector3 = Vector3(0.0, 2.0, 0.0)
+var hand_score_exponent : float = 1.0
+var hand_score_threshold : float = 0.1
+var head_rotation_scale : float = 2.0
+var hand_origin_multiplier : Vector3 = Vector3(-1.0, 1.0, 1.0)
+var head_origin_multiplier : Vector3 = Vector3(-1.0, 1.0, 1.0)
+var head_quat_multiplier_y : float = -1.0
+var head_quat_multiplier_z : float = -1.0
+var right_hand_landmark_axis_multiplier : Vector3 = Vector3(-1.0, -1.0, -1.0)
+var hand_landmark_smoothing : float = 0.75
+
+# Tracker watchdog (restart on stale data).
+const TRACKER_RESTART_GRACE_MS := 5000
+const TRACKER_STALE_MS := 3000
+const TRACKER_RESTART_COOLDOWN_MS := 5000
+const TRACKER_STARTUP_MAX_MS := 15000
+var _last_packet_time_ms : int = 0
+var _last_tracker_restart_ms : int = 0
+var _tracker_start_time_ms : int = 0
+var _has_received_packet : bool = false
 
 # Last packet we got, in case we need to process it again on a frame that
 # received no data. (FIXME: hack)
@@ -106,6 +139,7 @@ func _ready():
 	tracker_python_process.stop_process()
 
 	add_tracked_setting("hand_tracking_enabed", "Hand tracking enabled")
+	add_tracked_setting("prioritize_hand_latency", "Prioritize hand latency")
 	add_tracked_setting("mirror_mode", "Mirror mode")
 	add_tracked_setting("arm_rest_angle", "Arm rest angle", { "min" : 0.0, "max" : 180.0 })
 
@@ -121,6 +155,10 @@ func _ready():
 	add_tracked_setting(
 		"hand_count_change_time_threshold", "Hand count change time",
 		{ "min" : 0.0, "max" : 20.0 },
+		"advanced")
+	add_tracked_setting(
+		"hand_visibility_warmup_time", "Hand visibility warmup time",
+		{ "min" : 0.0, "max" : 1.0, "step" : 0.01 },
 		"advanced")
 
 	add_tracked_setting(
@@ -152,6 +190,27 @@ func _ready():
 		{ "min" : 1.0, "max" : 5.0 },
 		"advanced")
 
+	add_tracked_setting(
+		"use_gpu_delegate", "Use GPU delegate", {},
+		"advanced")
+	add_tracked_setting(
+		"hand_input_scale", "Hand Input Scale",
+		{ "min" : 0.25, "max" : 1.0, "step" : 0.05 },
+		"advanced")
+	add_tracked_setting(
+		"min_face_interval_ms", "Face Update Interval (ms)",
+		{ "min" : 0.0, "max" : 1000.0, "step" : 1.0 },
+		"advanced")
+	add_tracked_setting(
+		"min_hand_interval_ms", "Hand Update Interval (ms)",
+		{ "min" : 0.0, "max" : 1000.0, "step" : 1.0 },
+		"advanced")
+	add_tracked_setting(
+		"prefer_native_hands", "Prefer Native Hands",
+		{}, "advanced")
+	add_tracked_setting(
+		"native_hands_binary_path", "Native Hands Binary",
+		{}, "advanced")
 
 
 	add_tracked_setting(
@@ -162,6 +221,42 @@ func _ready():
 		"advanced")
 	add_tracked_setting(
 		"hand_to_head_scale", "Hand to Head Position Scale", { "min" : 0.01, "max" : 10.0 },
+		"advanced")
+	add_tracked_setting(
+		"model_origin_offset", "Model Origin Offset", {},
+		"advanced")
+	add_tracked_setting(
+		"hand_score_exponent", "Hand Score Exponent",
+		{ "min" : 0.1, "max" : 4.0, "step" : 0.05 },
+		"advanced")
+	add_tracked_setting(
+		"hand_score_threshold", "Hand Score Threshold",
+		{ "min" : 0.0, "max" : 1.0, "step" : 0.01 },
+		"advanced")
+	add_tracked_setting(
+		"head_rotation_scale", "Head Rotation Scale",
+		{ "min" : 0.0, "max" : 4.0, "step" : 0.05 },
+		"advanced")
+	add_tracked_setting(
+		"hand_origin_multiplier", "Hand Origin Multiplier", {},
+		"advanced")
+	add_tracked_setting(
+		"head_origin_multiplier", "Head Origin Multiplier", {},
+		"advanced")
+	add_tracked_setting(
+		"head_quat_multiplier_y", "Head Quaternion Multiplier Y",
+		{ "min" : -2.0, "max" : 2.0, "step" : 0.1 },
+		"advanced")
+	add_tracked_setting(
+		"head_quat_multiplier_z", "Head Quaternion Multiplier Z",
+		{ "min" : -2.0, "max" : 2.0, "step" : 0.1 },
+		"advanced")
+	add_tracked_setting(
+		"right_hand_landmark_axis_multiplier", "Right Landmark Axis Multiplier", {},
+		"advanced")
+	add_tracked_setting(
+		"hand_landmark_smoothing", "Hand Landmark Smoothing",
+		{ "min" : 0.0, "max" : 1.0, "step" : 0.01 },
 		"advanced")
 
 	add_tracked_setting(
@@ -216,6 +311,11 @@ func check_configuration() -> PackedStringArray:
 	if not check_mod_dependency("Mod_PoseIK", true):
 		errors.append("No PoseIK module detected after MediaPipeController. This is required to pose the model based on the MediaPipeController tracker data.")
 
+	if prefer_native_hands and OS.get_name() == "macOS":
+		var global_path = ProjectSettings.globalize_path(native_hands_binary_path)
+		if not FileAccess.file_exists(global_path):
+			errors.append("Native hands binary not found: " + global_path)
+
 	return errors
 
 func save_before(_settings_current: Dictionary):
@@ -224,6 +324,54 @@ func save_before(_settings_current: Dictionary):
 ## Convert a Vector3 to an array, for sending across an RPC call.
 static func _vec3_to_array(vec : Vector3):
 	return [vec[0], vec[1], vec[2]]
+
+func _get_effective_min_hand_interval_ms() -> int:
+	var interval_ms = min_hand_interval_ms
+	if prioritize_hand_latency:
+		interval_ms = mini(interval_ms, 8)
+	return maxi(interval_ms, 1)
+
+func _get_effective_hand_confidence_time_threshold() -> float:
+	var threshold = hand_confidence_time_threshold
+	if prioritize_hand_latency:
+		threshold = 0.0
+	return maxf(threshold, 0.0)
+
+func _get_effective_hand_count_change_time_threshold() -> float:
+	var threshold = hand_count_change_time_threshold
+	if prioritize_hand_latency:
+		threshold = minf(threshold, 0.0)
+	return maxf(threshold, 0.0)
+
+func _get_effective_hand_position_smoothing() -> float:
+	var smoothing = hand_position_smoothing
+	if prioritize_hand_latency:
+		smoothing = minf(smoothing, 1.5)
+	return maxf(smoothing, 0.01)
+
+func _get_effective_hand_rotation_smoothing() -> float:
+	var smoothing = hand_rotation_smoothing
+	if prioritize_hand_latency:
+		smoothing = minf(smoothing, 1.25)
+	return maxf(smoothing, 0.01)
+
+func _get_effective_hand_landmark_smoothing() -> float:
+	var smoothing = hand_landmark_smoothing
+	if prioritize_hand_latency:
+		smoothing = maxf(smoothing, 0.75)
+	return clampf(smoothing, 0.0, 1.0)
+
+func _get_effective_hand_score_exponent() -> float:
+	var exponent = hand_score_exponent
+	if prioritize_hand_latency:
+		exponent = minf(exponent, 1.0)
+	return maxf(exponent, 0.01)
+
+func _get_effective_hand_score_threshold() -> float:
+	var threshold = hand_score_threshold
+	if prioritize_hand_latency:
+		threshold = minf(threshold, 0.02)
+	return clampf(threshold, 0.0, 1.0)
 
 func load_after(_settings_old : Dictionary, _settings_new : Dictionary):
 	super.load_after(_settings_old, _settings_new)
@@ -243,18 +391,18 @@ func load_after(_settings_old : Dictionary, _settings_new : Dictionary):
 func scene_init():
 
 	_start_process()
+	_tracker_start_time_ms = Time.get_ticks_msec()
+	_last_packet_time_ms = _tracker_start_time_ms
+	_has_received_packet = false
 
-	# Find a port number that's open to use. Must be done before start_tracker.
-	# OR call the set port number RPC after changing it.
-	assert(!udp_server)
-	udp_server = PacketPeerUDP.new()
-	var udp_error = 1
-	_udp_port = udp_port_base
-	while udp_error != OK:
-		udp_error = udp_server.bind(_udp_port, "127.0.0.1")
-		if udp_error != OK:
-			_udp_port += 1
+	# Shared memory paths for tracker output.
+	shared_memory_path_face = get_app().get_cache_location().path_join("tracking_shm_face.bin")
+	shared_memory_path_hands = get_app().get_cache_location().path_join("tracking_shm_hands.bin")
 
+	shared_buffer_face = shared_buffer_class.new(shared_memory_path_face)
+	shared_buffer_hands = shared_buffer_class.new(shared_memory_path_hands)
+
+	_start_native_hands()
 	_start_tracker()
 
 	blend_shape_last_values = {}
@@ -281,11 +429,11 @@ func scene_init():
 func scene_shutdown():
 
 	_stop_tracker()
+	_stop_native_hands()
 
 	_stop_process()
-
-	udp_server.close()
-	udp_server = null
+	shared_buffer_face = null
+	shared_buffer_hands = null
 
 	var root = get_skeleton().get_parent()
 	var left_rest = root.get_node("LeftHandRestReference")
@@ -359,11 +507,14 @@ func _scan_video_devices():
 	var dl = tracker_python_process.call_rpc_sync(
 		"enumerate_camera_devices", [])
 	var device_list : Array = dl if dl is Array else []
-	print(device_list)
 
 	for device in device_list:
+		if device is Dictionary:
+			for key in device.keys():
+				var value = device[key]
+				if value is String:
+					device[key] = value.replace(char(0), "")
 		var device_generated_name = "{name} ({backend}:{index})".format(device)
-		print(device_generated_name)
 		_devices_list.append(device_generated_name)
 		_devices_by_list_entry[device_generated_name] = device
 
@@ -372,12 +523,16 @@ func _scan_video_devices():
 	_devices_by_list_entry["None"] = { "index" : -1 }
 
 func _start_tracker():
-	
-	tracker_python_process.call_rpc_async(
-		"set_udp_port_number", [_udp_port])
+	var enable_python_hands = hand_tracking_enabed and (not _using_native_hands)
+	var effective_confidence_time_threshold = _get_effective_hand_confidence_time_threshold()
+	var effective_hand_count_change_threshold = _get_effective_hand_count_change_time_threshold()
+	var effective_min_hand_interval_ms = _get_effective_min_hand_interval_ms()
 
 	tracker_python_process.call_rpc_async(
-		"set_hand_confidence_time_threshold", [hand_confidence_time_threshold])
+		"set_shared_memory_path", [shared_memory_path_face])
+
+	tracker_python_process.call_rpc_async(
+		"set_hand_confidence_time_threshold", [effective_confidence_time_threshold])
 
 	var video_device_index_to_use = 0
 	
@@ -392,7 +547,19 @@ func _start_tracker():
 	tracker_python_process.call_rpc_async(
 		"set_video_device_number", [video_device_index_to_use])
 	tracker_python_process.call_rpc_async(
-		"set_hand_count_change_time_threshold", [hand_count_change_time_threshold])
+		"set_hand_count_change_time_threshold", [effective_hand_count_change_threshold])
+
+	tracker_python_process.call_rpc_async(
+		"update_settings", [{
+			"hand_position_scale"  : _vec3_to_array(hand_position_scale),
+			"hand_position_offset" : _vec3_to_array(hand_position_offset),
+			"hand_to_head_scale"   : hand_to_head_scale,
+			"use_gpu_delegate"     : use_gpu_delegate,
+			"hand_input_scale"     : hand_input_scale,
+			"min_face_interval_ms" : min_face_interval_ms,
+			"min_hand_interval_ms" : effective_min_hand_interval_ms,
+			"enable_hand_tracking" : enable_python_hands
+		}])
 
 	tracker_python_process.call_rpc_async(
 		"start_tracker", [])
@@ -405,6 +572,9 @@ func _stop_tracker():
 	set_status("Stopped")
 
 func _send_settings_to_tracker():
+	var effective_confidence_time_threshold = _get_effective_hand_confidence_time_threshold()
+	var effective_hand_count_change_threshold = _get_effective_hand_count_change_time_threshold()
+	var effective_min_hand_interval_ms = _get_effective_min_hand_interval_ms()
 
 	# Don't send these if the tracker process isn't running. We'll send them
 	# after it starts, instead (called in _start_process).
@@ -428,17 +598,23 @@ func _send_settings_to_tracker():
 			"set_video_device_number", [-1])
 
 	tracker_python_process.call_rpc_async(
-		"set_hand_confidence_time_threshold", [hand_confidence_time_threshold])
+		"set_hand_confidence_time_threshold", [effective_confidence_time_threshold])
 		
 	tracker_python_process.call_rpc_async(
-		"set_hand_count_change_time_threshold", [hand_count_change_time_threshold])
+		"set_hand_count_change_time_threshold", [effective_hand_count_change_threshold])
 
 	# FIXME: Replace all of the above with this one call.
+	var enable_python_hands = hand_tracking_enabed and (not _using_native_hands)
 	tracker_python_process.call_rpc_async(
 		"update_settings", [{
 			"hand_position_scale"  : _vec3_to_array(hand_position_scale),
 			"hand_position_offset" : _vec3_to_array(hand_position_offset),
-			"hand_to_head_scale"   : hand_to_head_scale
+			"hand_to_head_scale"   : hand_to_head_scale,
+			"use_gpu_delegate"     : use_gpu_delegate,
+			"hand_input_scale"     : hand_input_scale,
+			"min_face_interval_ms" : min_face_interval_ms,
+			"min_hand_interval_ms" : effective_min_hand_interval_ms,
+			"enable_hand_tracking" : enable_python_hands
 		}])
 
 #endregion
@@ -542,19 +718,13 @@ func _process_single_packet(delta : float, parsed_data : Dictionary):
 		var hand_landmark_str = "hand_landmarks_" + hand_name # FIXME: Make this consistent.
 		# FIXME: Put all the hand stuff under one dictionary entry.
 
-		if hand_score_str in parsed_data:
-
-			var override_val : bool = false
-			if not (hand_score_str in last_parsed_data):
-				override_val = true
-			elif last_parsed_data[hand_score_str] < parsed_data[hand_score_str]:
-				override_val = true
-
-			if override_val:
-				last_parsed_data[hand_score_str] = parsed_data[hand_score_str]
-				last_parsed_data[hand_rotation_str] = parsed_data[hand_rotation_str]
-				last_parsed_data[hand_origin_str] = parsed_data[hand_origin_str]
-				last_parsed_data[hand_landmark_str] = parsed_data[hand_landmark_str]
+		if hand_score_str in parsed_data and hand_rotation_str in parsed_data and hand_origin_str in parsed_data and hand_landmark_str in parsed_data:
+			# Always apply most-recent hand data. Keeping only max-confidence
+			# frames causes visible lag/motion loss on quick hand movement.
+			last_parsed_data[hand_score_str] = parsed_data[hand_score_str]
+			last_parsed_data[hand_rotation_str] = parsed_data[hand_rotation_str]
+			last_parsed_data[hand_origin_str] = parsed_data[hand_origin_str]
+			last_parsed_data[hand_landmark_str] = parsed_data[hand_landmark_str]
 
 	if "blendshapes" in parsed_data:
 
@@ -578,31 +748,50 @@ func _process_single_packet(delta : float, parsed_data : Dictionary):
 	_current_error_to_show = ""
 
 func _process_new_packets(delta):
-	var most_recent_packet = null
+	var status_packet : Dictionary = {}
+	if shared_buffer_face:
+		status_packet = shared_buffer_face.read_status_packet()
+	if status_packet == {} and shared_buffer_hands:
+		status_packet = shared_buffer_hands.read_status_packet()
+	if status_packet != {}:
+		_process_single_packet(delta, status_packet)
+		if "error" in status_packet:
+			return
+
+	var face_data : Dictionary = {}
+	if shared_buffer_face:
+		face_data = shared_buffer_face.read_latest_frame()
+
+	var hands_data : Dictionary = {}
+	if _using_native_hands and shared_buffer_hands:
+		hands_data = shared_buffer_hands.read_latest_frame()
+
+	var combined : Dictionary = {}
+	if face_data != {}:
+		combined = face_data
+	elif hands_data != {}:
+		combined = hands_data
+
+	if hands_data != {}:
+		for key in [
+			"hand_left_origin", "hand_left_rotation", "hand_left_score",
+			"hand_right_origin", "hand_right_rotation", "hand_right_score",
+			"hand_landmarks_left", "hand_landmarks_right"
+		]:
+			if hands_data.has(key):
+				combined[key] = hands_data[key]
+
+	if combined != {}:
+		last_packet_received = combined.duplicate(true)
+		_last_packet_time_ms = Time.get_ticks_msec()
+		_has_received_packet = true
+		_process_single_packet(delta, combined)
+
 	var dropped_packets = 0
-
-	while true:
-		var packet = udp_server.get_packet()
-		
-		# FIXME: Disallow packets from remote systems, unless allowed
-		# explicitly.
-
-		var packet_string = packet.get_string_from_utf8()
-		var json = JSON.new()
-		json.parse(packet_string)
-		var parsed_data = json.data
-
-		if parsed_data:
-			last_packet_received = parsed_data.duplicate(true)
-			_process_single_packet(delta, parsed_data)
-
-		if len(packet) > 0:
-			if most_recent_packet != null:
-				dropped_packets += 1
-			most_recent_packet = packet
-		else:
-			break
-
+	if face_data.has("dropped_frames"):
+		dropped_packets += int(face_data["dropped_frames"])
+	if hands_data.has("dropped_frames"):
+		dropped_packets += int(hands_data["dropped_frames"])
 	if dropped_packets > 0:
 		if dropped_packets <= 2:
 			print_log(["Dropped packets (within tolerance): ", dropped_packets])
@@ -621,6 +810,59 @@ func _start_process():
 func _stop_process():
 	tracker_python_process.stop_process()
 
+func _start_native_hands():
+	_using_native_hands = false
+
+	if not prefer_native_hands:
+		return
+	if not hand_tracking_enabed:
+		return
+	if OS.get_name() != "macOS":
+		return
+
+	var global_path = ProjectSettings.globalize_path(native_hands_binary_path)
+	if not FileAccess.file_exists(global_path):
+		print_log(["Native hands binary not found: ", global_path])
+		return
+
+	if native_tracker_pid != -1:
+		_stop_native_hands()
+
+	var model_path = ProjectSettings.globalize_path("res://Mods/MediaPipe/_tracker/Project/hand_landmarker.task")
+	var effective_min_hand_interval_ms = _get_effective_min_hand_interval_ms()
+	var args : Array = [
+		"--shm-path", shared_memory_path_hands,
+		"--model", model_path,
+		"--min-interval-ms", str(effective_min_hand_interval_ms),
+		"--hand-position-scale", "%f,%f,%f" % [hand_position_scale.x, hand_position_scale.y, hand_position_scale.z],
+		"--hand-position-offset", "%f,%f,%f" % [hand_position_offset.x, hand_position_offset.y, hand_position_offset.z],
+		"--hand-to-head-scale", str(hand_to_head_scale)
+	]
+
+	var video_device_index_to_use = -1
+	if len(video_device) > 0:
+		if video_device[0] in _devices_by_list_entry:
+			var actual_device_data = _devices_by_list_entry[video_device[0]]
+			video_device_index_to_use = int(actual_device_data["index"])
+	args.append("--device")
+	args.append(str(video_device_index_to_use))
+
+	var is_vision_binary = native_hands_binary_path.to_lower().contains("vision")
+	if is_vision_binary and effective_min_hand_interval_ms > 0:
+		var fps_val = 1000.0 / float(effective_min_hand_interval_ms)
+		args.append("--fps")
+		args.append(str(fps_val))
+	native_tracker_pid = OS.create_process(global_path, args, false)
+	if native_tracker_pid != -1:
+		_using_native_hands = true
+		print_log(["Native hands tracker started. PID: ", native_tracker_pid])
+
+func _stop_native_hands():
+	if native_tracker_pid != -1:
+		OS.kill(native_tracker_pid)
+		native_tracker_pid = -1
+	_using_native_hands = false
+
 func _process(delta):
 
 	# Process RPC IO.
@@ -630,9 +872,6 @@ func _process(delta):
 	var skel : Skeleton3D = get_app().get_skeleton()
 
 	if not _init_complete:
-		return
-		
-	if not udp_server:
 		return
 
 	var model_root = get_model()
@@ -650,6 +889,8 @@ func _process(delta):
 		# Bail out early.
 		return
 
+	_maybe_restart_tracker()
+
 	_process_new_packets(delta)
 
 	var delta_scale = delta * 60.0
@@ -661,25 +902,17 @@ func _process(delta):
 	if last_parsed_data:
 		var parsed_data = last_parsed_data
 
-		# FIXME: Make these adjustable.
-		var model_origin_offset = Vector3(0.0, 2.0, 0.0)
-		var score_exponent = 1.5
-		var score_threshold = 0.1
-		var head_rotation_scale = 2.0
+		var score_exponent = _get_effective_hand_score_exponent()
+		var score_threshold = _get_effective_hand_score_threshold()
 
 		# These are for transforming individual feature points from the
 		# mediapipe hand coordinate into skeleton coordinates.
-		var hand_origin_multiplier = Vector3(1.0, 1.0, 1.0)
-		var head_origin_multiplier = Vector3(1.0, 1.0, 1.0)
-		var head_quat_multiplier = [1.0, 1.0, 1.0, 1.0]
+		var hand_origin_multiplier_local = hand_origin_multiplier
+		var head_origin_multiplier_local = head_origin_multiplier
+		var head_quat_multiplier = [1.0, head_quat_multiplier_y, head_quat_multiplier_z, 1.0]
 
 		var tracker_left = $Hand_Left
 		var tracker_right = $Hand_Right
-		
-		# FIXME: MIRROR MESS (CLEAN THIS UP)
-		hand_origin_multiplier = Vector3(-1.0, 1.0, 1.0)
-		head_origin_multiplier = Vector3(-1.0, 1.0, 1.0)
-		head_quat_multiplier = [1.0, -1.0, -1.0, 1.0]
 
 		# -----------------------------------------------------------------------------------------
 		# Hand packets
@@ -697,7 +930,7 @@ func _process(delta):
 				"index" : 0
 			}, {
 				"side" : "Right",
-			  	"tracker_object" : tracker_right,
+				"tracker_object" : tracker_right,
 				"rest_reference_object" : hand_rest_reference_right,
 				"index" : 1
 			}
@@ -709,13 +942,11 @@ func _process(delta):
 			# clean that up.
 			_update_hand_tracker(
 				delta, hand_data, parsed_data, score_threshold,
-				score_exponent, model_origin_offset, hand_origin_multiplier,
-				skel, delta_scale);
+				score_exponent, model_origin_offset, hand_origin_multiplier_local,
+				skel, delta_scale)
 
 		# -----------------------------------------------------------------------------------------
 		# Head packets
-		
-		# FIXME: Hardcoded transform
 		var head_origin_array = parsed_data["head_origin"]
 		if parsed_data["head_missing_time"] <= frames_missing_before_spine_reset:
 			$Head.transform.origin = $Head.transform.origin.lerp(
@@ -723,8 +954,8 @@ func _process(delta):
 				(Vector3(
 					head_origin_array[0],
 					head_origin_array[1],
-					head_origin_array[2]) * head_origin_multiplier),
-					delta_scale * (1.0 / head_position_smoothing))
+					head_origin_array[2]) * head_origin_multiplier_local),
+				delta_scale * (1.0 / head_position_smoothing))
 			var head_quat_array = parsed_data["head_quat"]
 			var head_euler = Basis(Quaternion(
 				head_quat_array[0] * head_quat_multiplier[0],
@@ -735,7 +966,6 @@ func _process(delta):
 				Basis.from_euler(head_euler * head_rotation_scale),
 				delta_scale * (1.0 / head_rotation_smoothing))
 		else:
-
 			# Haven't had face tracker data in a while? Just blend us back to a
 			# rest position.
 			var head_index : int = skel.find_bone("Head")
@@ -743,7 +973,6 @@ func _process(delta):
 			$Head.global_transform.basis = Basis(
 				$Head.global_transform.basis.get_rotation_quaternion().slerp(
 					rest_global.basis.get_rotation_quaternion(), blend_to_rest_speed * delta))
-
 
 		var hands = [ \
 			[ "Left", hand_landmarks_left, $Hand_Left, Basis() ], # FIXME: Remove the last value.
@@ -816,6 +1045,44 @@ func _process(delta):
 				var landmark_name : String = side + "_" + mediapipe_hand_landmark_names[landmark_index]
 				trackers["finger_positions"][landmark_name] = finger_tracker.global_transform.origin
 
+func _maybe_restart_tracker():
+	if not tracker_python_process:
+		return
+	if tracking_pause:
+		return
+
+	var now = Time.get_ticks_msec()
+	if _last_packet_time_ms == 0:
+		_last_packet_time_ms = now
+
+	var is_running = tracker_python_process.get_status() == KiriPythonWrapperInstance.KiriPythonWrapperStatus.STATUS_RUNNING
+
+	if not is_running:
+		# Avoid restart thrash during initial startup/extraction.
+		if not _has_received_packet and now - _tracker_start_time_ms < TRACKER_STARTUP_MAX_MS:
+			return
+		if now - _last_tracker_restart_ms < TRACKER_RESTART_COOLDOWN_MS:
+			return
+		_restart_tracker_process()
+		return
+
+	# Give tracker some time to start before declaring it stale.
+	if now - _tracker_start_time_ms < TRACKER_RESTART_GRACE_MS:
+		return
+
+	if _has_received_packet and now - _last_packet_time_ms > TRACKER_STALE_MS:
+		if now - _last_tracker_restart_ms < TRACKER_RESTART_COOLDOWN_MS:
+			return
+		_restart_tracker_process()
+
+func _restart_tracker_process():
+	_last_tracker_restart_ms = Time.get_ticks_msec()
+	_tracker_start_time_ms = _last_tracker_restart_ms
+	if tracker_python_process.get_status() == KiriPythonWrapperInstance.KiriPythonWrapperStatus.STATUS_RUNNING:
+		tracker_python_process.stop_process()
+	_start_process()
+	_start_tracker()
+
 #endregion
 
 #region Hands
@@ -856,40 +1123,39 @@ func _update_hand(hand, parsed_data, skel : Skeleton3D):
 	var hand_landmark_rotation_to_use = hand[3]
 	var hand_landmarks = hand[1]
 
-	for mark in parsed_data["hand_landmarks_" + which_hand]:
+	# Update debug landmark meshes once per hand, not once per landmark.
+	for landmark in hand_landmarks:
+		if landmark.mesh == null and debug_visible_hand_trackers:
+			landmark.mesh = SphereMesh.new()
+			landmark.mesh.radius = 0.004
+			landmark.mesh.height = landmark.mesh.radius * 2.0
+			landmark.material_override = preload(
+				"MediaPipeTrackerMaterial.tres")
+		elif landmark.mesh != null and (not debug_visible_hand_trackers):
+			landmark.mesh = null
 
-		# Update debug visibility.
-		for landmark in hand_landmarks:
-			if landmark.mesh == null and debug_visible_hand_trackers:
-				landmark.mesh = SphereMesh.new()
-				landmark.mesh.radius = 0.004
-				landmark.mesh.height = landmark.mesh.radius * 2.0
-				landmark.material_override = preload(
-					"MediaPipeTrackerMaterial.tres")
-			elif landmark.mesh != null and (not debug_visible_hand_trackers):
-				landmark.mesh = null
+	for mark in parsed_data["hand_landmarks_" + which_hand]:
 
 		var marker = hand_landmarks[mark_counter]
 		var marker_old_worldspace = marker.global_transform.origin
 		var marker_original_local = Vector3(mark[0], mark[1], mark[2]) # FIXME: Add a scaling value.
 
-		# FIXME: WHY THE HECK DO WE HAVE TO DO DO THIS!?!?!?!?!?!?!?!?!?!?!?!?!!!??!?!?!?!?!?!
 		if which_hand == "right":
-			marker_original_local[0] *= -1
-			marker_original_local[1] *= -1
-			marker_original_local[2] *= -1
+			marker_original_local[0] *= right_hand_landmark_axis_multiplier[0]
+			marker_original_local[1] *= right_hand_landmark_axis_multiplier[1]
+			marker_original_local[2] *= right_hand_landmark_axis_multiplier[2]
 	
 		var marker_new_local = hand_landmark_rotation_to_use * \
 			marker_original_local
 		var marker_new_worldspace = marker.get_parent().transform * marker_new_local
 		
-#						marker.transform.origin = \
-#							hand_landmark_rotation_to_use * \
-#							(Vector3(mark[0], mark[1], mark[2]) * hand_landmark_position_multiplier)
+	#						marker.transform.origin = \
+	#							hand_landmark_rotation_to_use * \
+	#							(Vector3(mark[0], mark[1], mark[2]) * hand_landmark_position_multiplier)
 		marker.global_transform.origin = lerp( \
 			marker_old_worldspace, \
 			marker_new_worldspace, \
-			0.25) # FIXME: Hardcoded smoothing
+			_get_effective_hand_landmark_smoothing())
 		
 		mark_counter += 1
 
@@ -1059,7 +1325,7 @@ func _update_hand_tracker(
 		tracker_ob.global_transform.basis = Basis(rot_quat1.slerp(rot_quat2, arm_reset_speed)) # FIXME: Hardcoded value
 		tracker_ob.global_transform.basis = tracker_ob.global_transform.basis.orthonormalized()
 
-	elif time_since_last_missing > 0.1: # FIXME: Hardcoded value.
+	elif time_since_last_missing > hand_visibility_warmup_time:
 
 		# Stretch the last bit of the score out with an exponent.
 		hand_score = pow(hand_score, score_exponent)
@@ -1151,7 +1417,7 @@ func _update_hand_tracker(
 #					#tracker_ob.transform.basis = reference_ob.transform.basis
 #					new_rotation = reference_ob.transform.basis
 			
-		var lerp_scale = 1.0 / hand_position_smoothing
+		var lerp_scale = 1.0 / _get_effective_hand_position_smoothing()
 		tracker_ob.transform.origin = tracker_ob.transform.origin.lerp(
 			target_origin,
 			hand_score * delta_scale * lerp_scale)
@@ -1159,12 +1425,15 @@ func _update_hand_tracker(
 		# FIXME: Hardcoded SLERP speed. Make configurable.
 		tracker_ob.transform.basis = Basis(
 			tracker_ob.transform.basis.orthonormalized().get_rotation_quaternion().slerp(
-			new_rotation, 1.0 / hand_rotation_smoothing)) # Basis(new_rotation.orthonormalized().get_rotation_quaternion())
+			new_rotation, 1.0 / _get_effective_hand_rotation_smoothing())) # Basis(new_rotation.orthonormalized().get_rotation_quaternion())
 		
 		var new_world_transform = tracker_ob.get_global_transform()
 		
 		# FIXME: Hardcoded smoothing value.
-		var interped_transform = old_world_transform.interpolate_with(new_world_transform, 0.75)
+		var basis_interp = 0.75
+		if prioritize_hand_latency:
+			basis_interp = 1.0
+		var interped_transform = old_world_transform.interpolate_with(new_world_transform, basis_interp)
 		tracker_ob.global_transform.basis = interped_transform.basis
 
 		#tracker_ob.transform.basis = new_rotation
