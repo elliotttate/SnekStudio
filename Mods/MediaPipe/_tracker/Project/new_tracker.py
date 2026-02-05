@@ -17,6 +17,7 @@ import sys
 import argparse
 import re
 import gc
+import subprocess
 
 import traceback
 import tracking_shared
@@ -100,6 +101,7 @@ class MediaPipeTracker:
         self.min_face_interval_ms = 33
         self.min_hand_interval_ms = 8
         self.enable_hand_tracking = True
+        self.capture_fps_target = 60.0
 
         # Hand detector confidence thresholds.
         self.hand_detection_confidence = 0.40
@@ -110,7 +112,44 @@ class MediaPipeTracker:
         self.shared_buffer = None
         self.shared_buffer_path = ""
         self._reinit_requested = False
+        self.runtime_backend_face = "Unknown"
+        self.runtime_backend_hands = "Unknown"
+        self._reset_perf_counters()
         self._recompute_minimum_frame_time()
+
+    def _reset_perf_counters(self):
+        now = time.time()
+        self._perf_window_start_time = now
+        self._perf_captured_frames = 0
+        self._perf_output_frames = 0
+        self._perf_face_callbacks = 0
+        self._perf_hand_callbacks = 0
+
+    def _maybe_log_perf_stats(self):
+        elapsed = time.time() - self._perf_window_start_time
+        if elapsed < 2.0:
+            return
+
+        with self.frames_queued_mutex:
+            queued_hands = self.frames_queued_hands
+            queued_face = self.frames_queued_face
+
+        capture_fps = float(self._perf_captured_frames) / elapsed
+        output_fps = float(self._perf_output_frames) / elapsed
+        face_callback_fps = float(self._perf_face_callbacks) / elapsed
+        hand_callback_fps = float(self._perf_hand_callbacks) / elapsed
+
+        self._write_log(
+            "Perf: capture=%.1f output=%.1f face_cb=%.1f hand_cb=%.1f qh=%d qf=%d backend(face=%s,hands=%s)" % (
+                capture_fps,
+                output_fps,
+                face_callback_fps,
+                hand_callback_fps,
+                queued_hands,
+                queued_face,
+                self.runtime_backend_face,
+                self.runtime_backend_hands))
+        self._reset_perf_counters()
 
     def _recompute_minimum_frame_time(self):
         frame_intervals = []
@@ -159,12 +198,21 @@ class MediaPipeTracker:
                 self.video_device_capture.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
                 self.video_device_capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
                 self.video_device_capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                self.video_device_capture.set(cv2.CAP_PROP_FPS, self.capture_fps_target)
             except Exception as e:
                 # Failed? Whatever. Just use the resolution it's stuck with.
                 pass
 
             if self.video_device_capture.isOpened():
-                self._write_log("Video device acquired")
+                actual_width = int(self.video_device_capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+                actual_height = int(self.video_device_capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                actual_fps = float(self.video_device_capture.get(cv2.CAP_PROP_FPS))
+                self._write_log(
+                    "Video device acquired (%dx%d @ %.1f fps, target %.1f)" % (
+                        actual_width,
+                        actual_height,
+                        actual_fps,
+                        float(self.capture_fps_target)))
             else:
                 self.video_device_capture = None
                 error_string = "Failed to open video device: %s" % str(self.video_device_index)
@@ -189,22 +237,27 @@ class MediaPipeTracker:
         # pose_landmarker_path = os.path.join(asset_path, "pose_landmarker.task")
         hand_landmarker_path = os.path.join(asset_path, "hand_landmarker.task")
 
-        gpu_delegate_failed = False
+        gpu_delegate_warning_logged = False
         def make_base_options(model_path):
-            nonlocal gpu_delegate_failed
+            nonlocal gpu_delegate_warning_logged
             if self.use_gpu_delegate:
                 try:
-                    return BaseOptions(
-                        model_asset_path = model_path,
-                        delegate = BaseOptions.Delegate.GPU)
+                    return (
+                        BaseOptions(
+                            model_asset_path = model_path,
+                            delegate = BaseOptions.Delegate.GPU),
+                        "GPU")
                 except Exception as e:
-                    if not gpu_delegate_failed:
+                    if not gpu_delegate_warning_logged:
                         self._write_log("GPU delegate unavailable, falling back to CPU: " + str(e))
-                        gpu_delegate_failed = True
-            return BaseOptions(model_asset_path = model_path)
+                        gpu_delegate_warning_logged = True
+            return (BaseOptions(model_asset_path = model_path), "CPU")
+
+        face_base_options, face_backend = make_base_options(face_landmarker_path)
+        hands_base_options, hands_backend = make_base_options(hand_landmarker_path)
 
         options = mediapipe.tasks.vision.FaceLandmarkerOptions(
-            base_options = make_base_options(face_landmarker_path),
+            base_options = face_base_options,
             running_mode = VisionRunningMode.LIVE_STREAM,
             output_face_blendshapes = True,
             output_facial_transformation_matrixes = True,
@@ -218,7 +271,7 @@ class MediaPipeTracker:
         #     result_callback = self._handle_result_pose)
 
         options_hands = mediapipe.tasks.vision.HandLandmarkerOptions(
-            base_options = make_base_options(hand_landmarker_path),
+            base_options = hands_base_options,
             running_mode = VisionRunningMode.LIVE_STREAM,
             num_hands = 2,
 
@@ -238,6 +291,13 @@ class MediaPipeTracker:
 
         self._write_log("Init hand landmarker...")
         self.landmarker_hands = vision.HandLandmarker.create_from_options(options_hands)
+
+        self.runtime_backend_face = face_backend
+        self.runtime_backend_hands = hands_backend
+        self._write_log(
+            "Runtime backend: face=%s hands=%s" % (
+                self.runtime_backend_face,
+                self.runtime_backend_hands))
 
         self._write_log("Init done")
 
@@ -260,6 +320,7 @@ class MediaPipeTracker:
             output_image: mediapipe.Image, timestamp_ms: int):
 
         self._last_face_result_timestamp = timestamp_ms
+        self._perf_face_callbacks += 1
 
         for transform in result.facial_transformation_matrixes:
             self.time_since_last_face_detection = 0.0
@@ -291,6 +352,7 @@ class MediaPipeTracker:
             output_image: mediapipe.Image, timestamp_ms: int):
 
         self._last_hand_result_timestamp = timestamp_ms
+        self._perf_hand_callbacks += 1
         # self._write_log("HAND RESULTS: ", timestamp_ms)
         # return
 
@@ -302,11 +364,9 @@ class MediaPipeTracker:
         if self.last_hand_count != len(result.hand_landmarks):
             self.last_hand_count = len(result.hand_landmarks)
             self.time_since_hand_count_changed = 0.0
-            self._write_log("Hand count changed.")
         else:
             self.time_since_hand_count_changed += 1.0
         if self.time_since_hand_count_changed < self.time_since_hand_count_changed_threshold:
-            self._write_log("Waiting on hand count change.")
             return
 
         # Default confidence to zero in case we don't see any hand
@@ -381,18 +441,25 @@ class MediaPipeTracker:
             used_handedness_fallback = False
             handedness_score = 0.0
             min_confidence_threshold = 0.55
+            raw_handedness_side = ""
             if len(handedness) > 0:
                 if len(handedness) > 1:
                     assert(handedness[0].score > handedness[1].score)
 
                 handedness_score = float(handedness[0].score)
 
-                # Trust MediaPipe handedness when confidence is high enough.
-                if handedness_score >= min_confidence_threshold:
-                    if handedness[0].category_name == "Right":
-                        handedness_decided = "right"
-                    elif handedness[0].category_name == "Left":
-                        handedness_decided = "left"
+                if handedness[0].category_name == "Right":
+                    raw_handedness_side = "right"
+                elif handedness[0].category_name == "Left":
+                    raw_handedness_side = "left"
+
+                # Trust handedness when confidence is high, but keep side
+                # assignment sticky once a side has been tracked well.
+                if len(raw_handedness_side) > 0:
+                    sticky_confidence = float(
+                        self.last_hand_data[raw_handedness_side]["position_confidence"])
+                    if handedness_score >= min_confidence_threshold or sticky_confidence >= 0.60:
+                        handedness_decided = raw_handedness_side
 
             if len(handedness_decided) == 0:
                 used_handedness_fallback = True
@@ -523,6 +590,7 @@ class MediaPipeTracker:
                 self.last_hand_count = 0
 
                 self.debug_try_closest_hand_when_confidence_low = False
+                self._reset_perf_counters()
 
             input_image = None
             success = True
@@ -582,6 +650,7 @@ class MediaPipeTracker:
                         image = blank_image_cv2.copy()
 
                     if success:
+                        self._perf_captured_frames += 1
 
                         # Convert image to MediaPipe.
                         image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
@@ -746,6 +815,9 @@ class MediaPipeTracker:
                         # Output the frame to shared buffer.
                         if self.shared_buffer:
                             self.shared_buffer.write_frame(output_data)
+                            self._perf_output_frames += 1
+
+                        self._maybe_log_perf_stats()
 
             self._write_log("Quitting")
 
@@ -893,6 +965,7 @@ class MediaPipeTracker:
 
 # ----------------------------------------------------------------------
 mediapipe_controller =  MediaPipeTracker()
+native_helper_process = None
 
 
 # ----------------------------------------------------------------------
@@ -931,6 +1004,45 @@ def set_hand_count_change_time_threshold(new_number):
 def update_settings(new_settings_dict):
     global mediapipe_controller
     mediapipe_controller.update_settings(new_settings_dict)
+
+def start_native_helper_process(binary_path, arg_list):
+    global native_helper_process
+    global mediapipe_controller
+
+    stop_native_helper_process()
+
+    try:
+        command = [str(binary_path)]
+        if isinstance(arg_list, list):
+            command += [str(v) for v in arg_list]
+        native_helper_process = subprocess.Popen(command)
+        mediapipe_controller._write_log(
+            "Started native helper process. PID=%d" % native_helper_process.pid)
+        return int(native_helper_process.pid)
+    except Exception as e:
+        mediapipe_controller._write_log(
+            "Failed to start native helper process: " + str(e))
+        native_helper_process = None
+        return -1
+
+def stop_native_helper_process():
+    global native_helper_process
+    global mediapipe_controller
+
+    if native_helper_process is None:
+        return
+
+    try:
+        native_helper_process.terminate()
+        native_helper_process.wait(timeout=1.0)
+    except Exception:
+        try:
+            native_helper_process.kill()
+        except Exception:
+            pass
+
+    mediapipe_controller._write_log("Stopped native helper process.")
+    native_helper_process = None
 
 
 def enumerate_camera_devices():

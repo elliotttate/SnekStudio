@@ -3,6 +3,15 @@ extends Control
 @export var controller : ModelController
 @export var camera_boom : Node3D
 
+@export var camera_rotation_scale : float = 0.5
+@export var camera_pan_scale : float = 0.001
+@export var camera_zoom_scale : float = 0.2
+@export var camera_drag_buttons : PackedInt32Array = [
+	MOUSE_BUTTON_MIDDLE,
+	MOUSE_BUTTON_RIGHT
+]
+@export var camera_pan_modifier_keys : PackedInt32Array = [KEY_SHIFT]
+
 var dragging_camera = false
 
 func _get_root():
@@ -15,8 +24,29 @@ func _process(_delta):
 	pass
 
 func _on_files_dropped(files):
-	# TODO: We'll hook this up to load VRMs and props
-	print("FILES WERE DROPPED HERE: ", files)
+	var app_root = _get_root()
+	for file_path in files:
+		if not (file_path is String):
+			continue
+		var extension = file_path.get_extension().to_lower()
+		if extension == "vrm":
+			app_root.load_vrm(file_path)
+		elif extension == "json":
+			app_root.load_settings(file_path)
+		else:
+			push_warning("Dropped file type not supported yet: " + file_path)
+
+func _is_camera_drag_button(button_index: int) -> bool:
+	for configured_button in camera_drag_buttons:
+		if configured_button == button_index:
+			return true
+	return false
+
+func _is_pan_modifier_active() -> bool:
+	for keycode in camera_pan_modifier_keys:
+		if Input.is_key_pressed(keycode):
+			return true
+	return false
 
 func _reset_window_title():
 	var full_title = ProjectSettings.get_setting("application/config/name")
@@ -26,12 +56,16 @@ func _reset_window_title():
 
 # Called when the node enters the scene tree for the first time.
 func _ready():
-	
-	# TODO(LOADING): Restore UI visibility and hidden/shown windows.
-	# TODO(SAVING): Save UI visibility and hidden/shown windows.
-	
 	_reset_window_title()
-	
+
+	# On macOS, the menu is in the native system menu bar, so collapse the
+	# in-app menu bar visually. We can't set visible=false because that would
+	# also hide the MenuBar children and prevent native menu promotion.
+	if OS.has_feature("macos"):
+		$ColorRect.custom_minimum_size = Vector2(0, 0)
+		$ColorRect.size = Vector2($ColorRect.size.x, 0)
+		$ColorRect.color = Color(0, 0, 0, 0)
+
 	set_process_unhandled_input(true)
 
 	get_viewport().files_dropped.connect(_on_files_dropped)
@@ -52,14 +86,8 @@ func _on_vrm_load_file_dialog_file_selected(path):
 
 func _gui_input(event):
 
-	# TODO: Make these configurable?
-	var rotation_scale = 0.5
-	var pan_scale = 0.001
-	var zoom_scale = 0.2
-
 	if event is InputEventMouseButton:
-		# FIXME: OffKai Steam-Deck hack!
-		if event.button_index == MOUSE_BUTTON_MIDDLE or event.button_index == MOUSE_BUTTON_RIGHT:
+		if _is_camera_drag_button(event.button_index):
 			if event.pressed:
 				dragging_camera = true
 			else:
@@ -68,28 +96,26 @@ func _gui_input(event):
 		
 		if event.pressed:
 			if event.button_index == MOUSE_BUTTON_WHEEL_UP:
-				camera_boom.zoom_camera(zoom_scale)
+				camera_boom.zoom_camera(camera_zoom_scale)
 				get_viewport().set_input_as_handled()
 			if event.button_index == MOUSE_BUTTON_WHEEL_DOWN:
-				camera_boom.zoom_camera(-zoom_scale)
+				camera_boom.zoom_camera(-camera_zoom_scale)
 				get_viewport().set_input_as_handled()
 
 	if event is InputEventMouseMotion:
 		if dragging_camera:
-			
-			# FIXME: Adding "escape" here is an OffKai hack.
-			if Input.is_key_pressed(KEY_SHIFT) or Input.is_key_pressed(KEY_ENTER):
+			if _is_pan_modifier_active():
 				
 				# Pan camera.
 				camera_boom.pan_camera(
-					-event.relative.x * pan_scale,
-					event.relative.y * pan_scale)
+					-event.relative.x * camera_pan_scale,
+					event.relative.y * camera_pan_scale)
 			else:
 			
 				# Rotate camera.
 				camera_boom.rotate_camera_relative(
-					-event.relative.y * rotation_scale,
-					-event.relative.x * rotation_scale)
+					-event.relative.y * camera_rotation_scale,
+					-event.relative.x * camera_rotation_scale)
 					
 
 

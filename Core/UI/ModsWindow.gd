@@ -1,6 +1,6 @@
 extends BasicSubWindow
 
-var _selected_mod = null
+var _selected_mod_instance_id : int = 0
 
 # Saved splitter offsets for both embedded and popout mode
 var embed_mod_list_offset: int = 0
@@ -31,15 +31,26 @@ func _update_error_list():
 		%ModWarningsLabel.hide()
 		%ModWarningsLabel.text = ""
 
-# FIXME: Kind of a hack until we figure out how to correctly update the pointer
-#   when mods are removed.
+func _set_selected_mod(mod: Node) -> void:
+	if is_instance_valid(mod):
+		_selected_mod_instance_id = mod.get_instance_id()
+	else:
+		_selected_mod_instance_id = 0
+
 func _get_selected_mod() -> Node:
+	if _selected_mod_instance_id == 0:
+		return null
+
+	var selected = instance_from_id(_selected_mod_instance_id)
+	if not (selected is Node):
+		_selected_mod_instance_id = 0
+		return null
+
 	var mods_node : Node = _get_mods_node()
-	if is_instance_valid(_selected_mod):
-		if mods_node:
-			if _selected_mod in mods_node.get_children():
-				if is_instance_valid(_selected_mod):
-					return _selected_mod
+	if mods_node and selected.get_parent() == mods_node:
+		return selected
+
+	_selected_mod_instance_id = 0
 	return null
 
 func _update_status_text_for_mod(mod):
@@ -92,17 +103,17 @@ func _handle_selection_change():
 			newly_selected_mod = _get_mods_node().get_child(selected[0])
 
 		if newly_selected_mod != _get_selected_mod():
-			_selected_mod = newly_selected_mod
+			_set_selected_mod(newly_selected_mod)
 			
 			# Clear out old mods window.
 			for child in %Mods_Settings_Panel.get_children():
 				%Mods_Settings_Panel.remove_child(child)
-			
+
 			# Create and add new settings panel.
-			if _selected_mod:
+			if newly_selected_mod:
 				%Mods_Settings_Panel.add_child(
-					_selected_mod.get_settings_window())
-				%TextEdit_ModName.text = _selected_mod.name
+					newly_selected_mod.get_settings_window())
+				%TextEdit_ModName.text = newly_selected_mod.name
 				%TextEdit_ModName.editable = true
 			else:
 				%TextEdit_ModName.text = ""
@@ -201,15 +212,22 @@ func _on_button_remove_mod_pressed():
 	var selected_item = mods_list_node.get_selected_items()
 	if len(selected_item) < 1:
 		return
+
+	var removed_index : int = selected_item[0]
 	
 	var mods_node = _get_mods_node()
-	var mod = mods_node.get_child(selected_item[0])
+	var mod = mods_node.get_child(removed_index)
 	mod.scene_shutdown()
 	mods_node.remove_child(mod)
+	_set_selected_mod(null)
 	mod.queue_free()
-	_handle_selection_change()
 
 	update_mods_list()
+
+	if mods_list_node.item_count > 0:
+		var next_index = mini(removed_index, mods_list_node.item_count - 1)
+		mods_list_node.select(next_index)
+	_handle_selection_change()
 
 func _on_button_add_mod_pressed():
 	var add_window = _get_app_root().get_node("%UI_Root/%ModAddWindow")

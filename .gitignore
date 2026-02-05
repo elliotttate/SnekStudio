@@ -27,3 +27,16 @@ Build/godot.zip
 Build/godot_templates.tpz
 
 Saved/*
+
+# Native tracker build artifacts
+NativeTrackers/MediaPipeMetalTracker/third_party/mediapipe/
+NativeTrackers/MediaPipeMetalTracker/bin/
+
+# macOS build output
+Build_macOS/
+
+# System files
+.DS_Store
+
+# Temp directories
+res:/

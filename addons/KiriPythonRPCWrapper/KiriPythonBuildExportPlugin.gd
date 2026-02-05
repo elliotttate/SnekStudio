@@ -29,10 +29,17 @@ func _export_begin(
 	if "windows" in features:
 		if "x86_64" in features:
 			platform_list.append("Windows-x86_64")
-	# FIXME: MacOS stuff?
+	if "macos" in features:
+		if "arm64" in features:
+			platform_list.append("macOS-arm64")
+		if "x86_64" in features:
+			platform_list.append("macOS-x86_64")
 	
 	for platform in platform_list:
 		var archive_to_export = build_wrangler._detect_archive_for_build(platform)
+		if not FileAccess.file_exists(archive_to_export):
+			push_warning("Python archive not found for platform ", platform, ": ", archive_to_export)
+			continue
 		var file_contents : PackedByteArray = FileAccess.get_file_as_bytes(archive_to_export)
 		add_file(archive_to_export, file_contents, false)
 

@@ -57,6 +57,41 @@ func _get_wrapper_cache_path() -> String:
 func _get_wrapper_script_cache_path() -> String:
 	return _get_wrapper_cache_path().path_join("addons/KiriPythonRPCWrapper/KiriPythonRPCWrapper/__init__.py")
 
+## Convert a packet byte array into a UTF-8 string, trimming embedded
+## nulls/spaces to avoid Godot 4.6+ NUL warnings.
+func _packet_bytes_to_string(packet: PackedByteArray) -> String:
+	if packet == null or packet.size() == 0:
+		return ""
+	var end := packet.size()
+	for i in range(end):
+		if packet[i] == 0:
+			end = i
+			break
+	while end > 0 and (packet[end - 1] == 0 or packet[end - 1] == 0x20):
+		end -= 1
+	if end <= 0:
+		return ""
+	return packet.slice(0, end).get_string_from_utf8()
+
+## Recursively strip NUL characters from strings coming from JSON-RPC.
+func _strip_nuls_in_variant(value):
+	if value is String:
+		return value.replace(char(0), "")
+	if value is Array:
+		var out_array: Array = []
+		for item in value:
+			out_array.append(_strip_nuls_in_variant(item))
+		return out_array
+	if value is Dictionary:
+		var out_dict: Dictionary = {}
+		for key in value.keys():
+			var new_key = key
+			if new_key is String:
+				new_key = new_key.replace(char(0), "")
+			out_dict[new_key] = _strip_nuls_in_variant(value[key])
+		return out_dict
+	return value
+
 ## Unpack and setup Python, if necessary.
 ##
 ## FIXME: For now, use force_unpack_extras in development and after an update to
@@ -393,8 +428,11 @@ func poll() -> Error:
 			# Tell any awaiting async calls that they're never getting an
 			# answer. So sad.
 			_rpc_async_response_received.emit(null)
+			push_error("poll(): Disconnected from RPC client. state=%s error=%s" % [
+				str(communication_packet_socket.get_state()),
+				str(communication_packet_socket.get_last_error())
+			])
 			stop_process()
-			push_error("poll(): Disconnected from RPC client.")
 			return FAILED
 		
 		# Send all waiting requests
@@ -415,8 +453,12 @@ func poll() -> Error:
 		# Check for responses.
 		var packet = communication_packet_socket.get_next_packet()
 		while packet != null:
-			var packet_dict = JSON.parse_string(packet.get_string_from_utf8())
+			var packet_str = _packet_bytes_to_string(packet)
+			var packet_dict = null
+			if packet_str != "":
+				packet_dict = JSON.parse_string(packet_str)
 			if packet_dict:
+				packet_dict = _strip_nuls_in_variant(packet_dict)
 				
 				if packet_dict.has("kirijsonrpcerror"):
 					push_error(packet_dict["kirijsonrpcerror"])

@@ -183,6 +183,14 @@ func unpack_python():
 	var cache_path_godot : String = _get_cache_path_godot()
 	_delete_recursive(cache_path_godot)
 
+	# Prevent the editor/importer from scanning the runtime cache.
+	var ignore_path = cache_path_godot.path_join(".gdignore")
+	if not FileAccess.file_exists(ignore_path):
+		var ignore_file := FileAccess.open(ignore_path, FileAccess.WRITE)
+		if ignore_file:
+			ignore_file.store_line("Generated runtime cache; ignore in editor.")
+			ignore_file.close()
+
 	# Realistically, this will be empty after that purge.
 	var cache_status : Dictionary = get_cache_status()
 

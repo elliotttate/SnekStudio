@@ -1,0 +1,13 @@
+{
+  "": {
+    "dependencies": "/Users/briantate/Documents/GitHub/SnekStudio/NativeTrackers/MacVisionTracker/.build/arm64-apple-macosx/release/SnekVisionTracker.build/SnekVisionTracker.d",
+    "object": "/Users/briantate/Documents/GitHub/SnekStudio/NativeTrackers/MacVisionTracker/.build/arm64-apple-macosx/release/SnekVisionTracker.build/SnekVisionTracker.o",
+    "swift-dependencies": "/Users/briantate/Documents/GitHub/SnekStudio/NativeTrackers/MacVisionTracker/.build/arm64-apple-macosx/release/SnekVisionTracker.build/master.swiftdeps"
+  },
+  "/Users/briantate/Documents/GitHub/SnekStudio/NativeTrackers/MacVisionTracker/Sources/main.swift": {
+    "object": "/Users/briantate/Documents/GitHub/SnekStudio/NativeTrackers/MacVisionTracker/.build/arm64-apple-macosx/release/SnekVisionTracker.build/main.swift.o",
+    "swiftmodule": "/Users/briantate/Documents/GitHub/SnekStudio/NativeTrackers/MacVisionTracker/.build/arm64-apple-macosx/release/SnekVisionTracker.build/main~partial.swiftmodule",
+    "swift-dependencies": "/Users/briantate/Documents/GitHub/SnekStudio/NativeTrackers/MacVisionTracker/.build/arm64-apple-macosx/release/SnekVisionTracker.build/main.swiftdeps",
+    "diagnostics": "/Users/briantate/Documents/GitHub/SnekStudio/NativeTrackers/MacVisionTracker/.build/arm64-apple-macosx/release/SnekVisionTracker.build/main.dia"
+  }
+}

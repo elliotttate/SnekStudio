@@ -77,14 +77,8 @@ func load_cache() -> Error:
 	if compression_method == -1:
 		_tar_file_cache = compressed_buffer
 	else:
-		var decompressed_data : PackedByteArray = PackedByteArray()
-		while len(decompressed_data) == 0:
-			decompressed_data = compressed_buffer.decompress(
-				buff_size, compression_method)
-			buff_size *= 2
-			
-			if buff_size >= 1024*1024*1024*10:
-				return ERR_OUT_OF_MEMORY
+		var decompressed_data : PackedByteArray = \
+			compressed_buffer.decompress_dynamic(-1, compression_method)
 
 		if len(decompressed_data):
 			_tar_file_cache = decompressed_data
@@ -97,6 +91,38 @@ func load_cache() -> Error:
 #endregion
 
 #region Number wrangling
+
+## Strip trailing null bytes and spaces from a TAR field byte array before
+## converting to a UTF-8 string. TAR fields are padded/terminated with null
+## bytes (0x00) and/or spaces (0x20). Godot 4.6+ includes null bytes in
+## get_string_from_utf8() which breaks null-terminated TAR field parsing.
+func _tar_field_to_string(field : PackedByteArray) -> String:
+	if len(field) == 0:
+		return ""
+	var end := len(field)
+	for i in range(end):
+		if field[i] == 0:
+			end = i
+			break
+	while end > 0 and field[end - 1] == 0x20:
+		end -= 1
+	if end <= 0:
+		return ""
+	return field.slice(0, end).get_string_from_utf8()
+
+## PAX headers are text but can still be NUL-terminated. Trim at the first
+## NUL to avoid UTF-8 warnings without stripping significant spaces.
+func _pax_bytes_to_string(bytes: PackedByteArray) -> String:
+	if len(bytes) == 0:
+		return ""
+	var end := len(bytes)
+	for i in range(end):
+		if bytes[i] == 0:
+			end = i
+			break
+	if end <= 0:
+		return ""
+	return bytes.slice(0, end).get_string_from_utf8()
 
 func _octal_str_to_int(s : String) -> int:
 	var ret : int = 0;
@@ -195,25 +221,25 @@ func open(path: String) -> Error:
 		var tar_ustar_file_prefix = chunk.slice(345, 345+155)
 
 		# Pluck out the relevant bits we need for the record.
-		tar_record.filename = tar_chunk_name.get_string_from_utf8()
+		tar_record.filename = _tar_field_to_string(tar_chunk_name)
 
-		tar_record.file_size = _octal_str_to_int(tar_chunk_size.get_string_from_utf8())
-		tar_record.mode = tar_chunk_mode.get_string_from_utf8()
-		tar_record.is_link = (tar_chunk_link_indicator[0] != 0 and tar_chunk_link_indicator.get_string_from_utf8()[0] == "2")
-		tar_record.link_destination = tar_chunk_link_file.get_string_from_utf8()
-		
-		tar_record.is_directory = (tar_chunk_link_indicator[0] != 0 and tar_chunk_link_indicator.get_string_from_utf8()[0] == "5")
+		tar_record.file_size = _octal_str_to_int(_tar_field_to_string(tar_chunk_size))
+		tar_record.mode = _tar_field_to_string(tar_chunk_mode)
+		tar_record.is_link = (tar_chunk_link_indicator[0] != 0 and _tar_field_to_string(tar_chunk_link_indicator) == "2")
+		tar_record.link_destination = _tar_field_to_string(tar_chunk_link_file)
+
+		tar_record.is_directory = (tar_chunk_link_indicator[0] != 0 and _tar_field_to_string(tar_chunk_link_indicator) == "5")
 
 		if tar_chunk_link_indicator[0] != 0:
-			tar_record.type_indicator = tar_chunk_link_indicator.get_string_from_utf8()
+			tar_record.type_indicator = _tar_field_to_string(tar_chunk_link_indicator)
 		else:
 			tar_record.type_indicator = ""
-		
+
 		# Append prefix if this is the "ustar" format.
 		# TODO: Test this.
-		if tar_ustar_indicator.get_string_from_utf8() == "ustar":
+		if _tar_field_to_string(tar_ustar_indicator) == "ustar":
 			tar_record.filename = \
-				tar_ustar_file_prefix.get_string_from_utf8() + \
+				_tar_field_to_string(tar_ustar_file_prefix) + \
 				tar_record.filename
 		
 		# TODO: Things we skipped:
@@ -241,7 +267,7 @@ func open(path: String) -> Error:
 				tar_record.offset,
 				tar_record.offset + tar_record.file_size)
 			
-			var paxheader_str : String = paxheader_data.get_string_from_utf8()
+			var paxheader_str : String = _pax_bytes_to_string(paxheader_data)
 			
 			# FIXME: Do some error checking here.
 			var paxheader_lines = paxheader_str.split("\n", false)
@@ -274,7 +300,7 @@ func open(path: String) -> Error:
 			# Add it to our record list.
 			_internal_file_list_indices[tar_record.filename] = len(_internal_file_list)
 			_internal_file_list.append(tar_record)
-	
+
 	return OK
 
 # Extract a file into memory as a PackedByteArray.
@@ -340,11 +366,15 @@ func unpack_file(dest_path : String, filename : String, force_overwrite : bool =
 
 			# If the file is there and it's a complete file, then we're probably
 			# done. We can't check or set mtime through Godot's API, though.
-			var f : FileAccess = FileAccess.open(full_dest_path, FileAccess.READ)
-			if f.get_length() == record.file_size:
-				#print("Skip (file exist): ", full_dest_path)
-				need_file_made = false
-			f.close()
+			if FileAccess.file_exists(full_dest_path) \
+					and not DirAccess.dir_exists_absolute(full_dest_path) \
+					and not record.is_directory and not record.is_link:
+				var f : FileAccess = FileAccess.open(full_dest_path, FileAccess.READ)
+				if f != null:
+					if f.get_length() == record.file_size:
+						#print("Skip (file exist): ", full_dest_path)
+						need_file_made = false
+					f.close()
 
 	if not record.is_link and OS.get_name() != "Windows":
 		if FileAccess.file_exists(full_dest_path) || DirAccess.dir_exists_absolute(full_dest_path):

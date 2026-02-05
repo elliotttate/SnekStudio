@@ -34,7 +34,7 @@ func _ready() -> void:
 			if FileAccess.file_exists(possible_description_file_full):
 				var desc_file : FileAccess = \
 					FileAccess.open(possible_description_file_full, FileAccess.READ)
-				mod_entry["description"] = desc_file.get_as_text(true)
+				mod_entry["description"] = desc_file.get_as_text()
 				desc_file.close()
 				break
 

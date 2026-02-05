@@ -1,0 +1,38 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
+
+cc_library(
+    name = "shared_ring_buffer",
+    srcs = ["src/shared_ring_buffer.cc"],
+    hdrs = ["src/shared_ring_buffer.h"],
+    visibility = ["//visibility:public"],
+)
+
+cc_binary(
+    name = "mediapipe_metal_tracker",
+    srcs = ["src/main.cc"],
+    copts = ["-std=c++17"],
+    deps = [
+        ":shared_ring_buffer",
+        "@mediapipe//mediapipe/framework/formats:image",
+        "@mediapipe//mediapipe/framework/formats:image_frame",
+        "@mediapipe//mediapipe/tasks/cc/core:base_options",
+        "@mediapipe//mediapipe/tasks/cc/vision/hand_landmarker:hand_landmarker",
+        "@mediapipe//mediapipe/tasks/cc/vision/hand_landmarker:hand_landmarker_result",
+        "@mediapipe//mediapipe/tasks/cc/vision/core:image_processing_options",
+        "@mediapipe//mediapipe/tasks/cc/vision/core:vision_task_api",
+        "@mediapipe//mediapipe/framework/port:statusor",
+        "@mediapipe//mediapipe/framework/port:status",
+        "@mediapipe//mediapipe/framework/port:logging",
+        "@mediapipe//mediapipe/framework/formats:classification_proto",
+        "@mediapipe//mediapipe/framework/formats:landmark_proto",
+        "@mediapipe//mediapipe/framework/formats:landmark_cc_proto",
+        "@mediapipe//mediapipe/framework/formats:classification_cc_proto",
+        "@opencv//:opencv",
+    ],
+    linkopts = [
+        "-framework", "Metal",
+        "-framework", "Foundation",
+        "-framework", "Accelerate",
+    ],
+    visibility = ["//visibility:public"],
+)

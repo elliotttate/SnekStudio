@@ -74,9 +74,13 @@ func _load_mods() -> void:
 	var mods_paths : PackedStringArray = []
 
 	# If we're running a build, make sure we add mods next to the binary by
-	# default.
+	# default. On macOS, the executable is inside the .app bundle, so we need
+	# to go up to the directory containing the .app.
 	if not OS.has_feature("editor"):
-		var default_mods_dir : String = OS.get_executable_path().get_base_dir().path_join("Mods")
+		var base_dir : String = OS.get_executable_path().get_base_dir()
+		if OS.has_feature("macos") and base_dir.ends_with("Contents/MacOS"):
+			base_dir = base_dir.get_base_dir().get_base_dir().get_base_dir()
+		var default_mods_dir : String = base_dir.path_join("Mods")
 		mods_paths.append(default_mods_dir)
 
 	# Add other environment-variable-defined mod locations.
@@ -98,15 +102,20 @@ func _load_mods() -> void:
 	_mods_loaded = true
 
 func _ready():
-	
+
 	_load_mods()
 
 	set_background_transparency(true)
 
 	# Auto-load on startup.
 	load_settings()
-	
-	$AudioStreamRecord.play()
+
+	# On macOS, AudioStreamMicrophone causes a crash on exit due to a Godot
+	# engine bug (AudioStreamPlaybackMicrophone destructor calls
+	# set_input_device_active on an already-destroyed AudioServer).
+	# Skip playing the microphone stream; LipSync mod handles its own audio.
+	if not OS.has_feature("macos"):
+		$AudioStreamRecord.play()
 
 func _exit_tree():
 	# We may need to kill some background processes and stuff (like the
@@ -168,6 +177,86 @@ func _get_current_model_base_name():
 	var last_vrm_path = $ModelController.get_last_loaded_vrm()
 	var model_base_name = last_vrm_path.get_file()
 	return model_base_name	
+
+func _get_default_collider_debug_visibility(collider_data: Array) -> bool:
+	for collider in collider_data:
+		if collider is Dictionary and collider.get("visible") is bool:
+			return collider["visible"]
+
+	var ui_root = _get_ui_root()
+	if ui_root:
+		var ui_collider_window = ui_root.get_node_or_null("%SettingsWindow_Colliders")
+		if ui_collider_window:
+			return ui_collider_window.visible
+	return false
+
+func _build_vrm_collider_dict(
+	bone_name: String,
+	position: Vector3,
+	radius: float,
+	visible: bool
+) -> Dictionary:
+	return {
+		"position": [position.x, position.y, position.z],
+		"radius": radius,
+		"bone_name": bone_name,
+		"from_vrm": true,
+		"enabled": true,
+		"visible": visible
+	}
+
+func _merge_collider_if_missing(collider_data: Array, new_collider: Dictionary) -> void:
+	var fields_to_compare = ["position", "radius", "bone_name"]
+	for existing_collider in collider_data:
+		if not (existing_collider is Dictionary):
+			continue
+
+		var is_this_collider = true
+		for field in fields_to_compare:
+			if not existing_collider.has(field) or not new_collider.has(field):
+				is_this_collider = false
+				break
+			if not _compare_values(existing_collider[field], new_collider[field]):
+				is_this_collider = false
+				break
+
+		if is_this_collider:
+			existing_collider["from_vrm"] = true
+			if not (existing_collider.get("enabled") is bool):
+				existing_collider["enabled"] = true
+			if not (existing_collider.get("visible") is bool) and new_collider.get("visible") is bool:
+				existing_collider["visible"] = new_collider["visible"]
+			return
+
+	collider_data.append(new_collider)
+
+func _reset_ui_to_default() -> void:
+	var ui_root = _get_ui_root()
+	if not ui_root:
+		return
+
+	ui_root.visible = true
+
+	# Restore all serializable windows to non-popout + hidden state.
+	for subwindow in subwindows:
+		if not is_instance_valid(subwindow):
+			continue
+		if subwindow.popped_out:
+			subwindow._set_popped_out(false)
+		subwindow.hide()
+		subwindow.embed_window_pos = Vector2(0, 0)
+		subwindow.embed_window_size = Vector2(0, 0)
+		subwindow.popout_window_pos = Vector2i(0, 0)
+		subwindow.popout_window_size = Vector2i(0, 0)
+
+	_update_window_decorations()
+
+func _center_main_window(window_size: Vector2i) -> void:
+	var screen_index = DisplayServer.window_get_current_screen()
+	if screen_index < 0 or screen_index >= DisplayServer.get_screen_count():
+		return
+	var usable_rect = DisplayServer.screen_get_usable_rect(screen_index)
+	get_viewport().set_position(usable_rect.position + ((usable_rect.size - window_size) / 2))
 
 func _save_colliders_for_current_model():
 	var model_base_name = _get_current_model_base_name()
@@ -273,7 +362,8 @@ func reset_settings_to_default() -> void:
 	# Reset background color.
 	set_background_color(Color(1.0, 0.0, 1.0, 1.0))
 
-	# TODO: Reset UI visibility.
+	# Reset UI visibility/window state.
+	_reset_ui_to_default()
 
 	# Audio volume.
 	AudioServer.set_bus_volume_db(AudioServer.get_bus_index("Master"), 0.0)
@@ -282,10 +372,9 @@ func reset_settings_to_default() -> void:
 	var viewport_default_size = Vector2i(
 		ProjectSettings.get_setting("display/window/size/viewport_width"),
 		ProjectSettings.get_setting("display/window/size/viewport_height"))
-	get_viewport().set_size(viewport_default_size)
-	# Note: Not messing with window position (it doesn't really have a default).
-	# FIXME: Make it default to screen center?
 	get_viewport().mode &= ~Window.MODE_MAXIMIZED
+	get_viewport().set_size(viewport_default_size)
+	_center_main_window(viewport_default_size)
 
 	# Update UI with defaults.
 	_force_update_ui()
@@ -497,7 +586,6 @@ func deserialize_settings(settings_dict, do_settings=true, do_mods=true):
 		if "mods" in settings_dict:
 			shutdown_mods()
 			for mod_definition in settings_dict["mods"]:
-				print(mod_definition)
 				var packed_scene = load(mod_definition["scene_path"])
 				if packed_scene:
 					var scene = packed_scene.instantiate()
@@ -554,13 +642,21 @@ func load_settings(path : String = ""):
 			{
 				"name": "MediaPipeController",
 				"scene_path": "res://Mods/MediaPipe/MediaPipeController.tscn",
-				"settings": {
-				"arm_rest_angle": 60,
-				"debug_visible_hand_trackers": false,
-				"hand_confidence_time_threshold": 1,
-				"hand_count_change_time_threshold": 1,
-				"hand_tracking_enabed": true,
-				"mirror_mode": true,
+					"settings": {
+					"arm_rest_angle": 60,
+					"debug_visible_hand_trackers": false,
+						"hand_confidence_time_threshold": 0.0,
+					"hand_count_change_time_threshold": 0.0,
+					"hand_visibility_warmup_time": 0.0,
+					"hand_tracking_enabed": true,
+					"prioritize_hand_latency": true,
+					"use_gpu_delegate": true,
+					"hand_input_scale": 0.75,
+					"min_face_interval_ms": 33,
+					"min_hand_interval_ms": 8,
+					"prefer_native_hands": true,
+					"native_hands_binary_path": "res://NativeTrackers/MediaPipeMetalTracker/bin/SnekMediaPipeMetalTracker",
+					"mirror_mode": true,
 				"tracking_pause": false,
 				"use_mediapipe_shapes": true,
 				"use_vrm_basic_shapes": true,
@@ -626,86 +722,90 @@ func load_settings(path : String = ""):
 ## failure.
 func load_vrm(path) -> bool:
 
-	# FIXME: Handle failure cases.
-
 	shutdown_mods()
 	var new_model_root : Node3D = $ModelController.load_vrm(path)
 
 	if not new_model_root:
 		reinit_mods()
 		push_error("Failed to load VRM: ", path)
+		_force_update_ui()
 		return false
 
 	# Load colliders list
 	var collider_data : Array = get_colliders(true)
+	var default_collider_visibility : bool = _get_default_collider_debug_visibility(collider_data)
 
 	# Clear "from_vrm" from everything loaded because we'll correlate
 	# loaded colliders in the next step.
 	for collider in collider_data:
-		collider["from_vrm"] = false
+		if collider is Dictionary:
+			collider["from_vrm"] = false
 
 	# Add colliders from VRM (the ones used for springbone collisions).
 	var model = $ModelController.get_node_or_null("Model")
 	if model:
 		var secondary_path = NodePath("secondary") #model.vrm_secondary
-		var secondary = model.get_node(secondary_path)
+		var secondary = model.get_node_or_null(secondary_path)
 
-		#if collider_data == null:
-		#	collider_data = []
-
-		var do_vrm_colliders = false
+		var do_vrm_colliders = true
 		if secondary != null and do_vrm_colliders:
-			var collider_groups = secondary.collider_groups
-			for collider_group in collider_groups:
-				for sphere_collider in collider_group.colliders:
-
-					# FIXME: Add support for capsules.
-					if sphere_collider.is_capsule:
+			var collider_groups = secondary.get("collider_groups")
+			if collider_groups is Array:
+				for collider_group in collider_groups:
+					if not collider_group:
 						continue
+					var vrm_colliders = collider_group.get("colliders")
+					if not (vrm_colliders is Array):
+						continue
+					for vrm_collider in vrm_colliders:
+						if not vrm_collider:
+							continue
+						var bone_name = str(vrm_collider.get("bone"))
+						if bone_name == "":
+							continue
 
-					var bone_name = sphere_collider.bone			
+						var collider_offset = vrm_collider.get("offset")
+						if not (collider_offset is Vector3):
+							continue
+						var collider_radius_raw = vrm_collider.get("radius")
+						if not (collider_radius_raw is float or collider_radius_raw is int):
+							continue
+						var collider_radius = float(collider_radius_raw)
+						var collider_is_capsule = bool(vrm_collider.get("is_capsule"))
 
-					var new_collider = {}
-					
-					new_collider["position"] = [
-						sphere_collider.offset[0],
-						sphere_collider.offset[1],
-						sphere_collider.offset[2]]
-						
-					new_collider["radius"] = sphere_collider.radius
-					new_collider["bone_name"] = bone_name	
-					new_collider["from_vrm"] = true
-					
-					# See if this new one matches and existing collider.
-					var found_collider = null
-					for existing_collider in collider_data:
-						var fields_to_compare = [
-							"position", "radius",
-							"bone_name" ]
-						
-						var is_this_collider = true
-						for field in fields_to_compare:
-							if not _compare_values(existing_collider[field], new_collider[field]):
-								is_this_collider = false
-								break
+						var new_collider = _build_vrm_collider_dict(
+							bone_name,
+							collider_offset,
+							collider_radius,
+							default_collider_visibility)
+						_merge_collider_if_missing(collider_data, new_collider)
 
-						if is_this_collider:
-							existing_collider["from_vrm"] = true
-							found_collider = existing_collider
-							break
-					
-					# No loaded collider found? Add it.
-					if found_collider == null:
-						collider_data.append(new_collider)
+						# App colliders are sphere-only. For capsule colliders, preserve
+						# collision extents by adding the tail endpoint as a second sphere.
+						if collider_is_capsule:
+							var tail_offset = vrm_collider.get("tail")
+							if tail_offset is Vector3 and not tail_offset.is_equal_approx(collider_offset):
+								var tail_collider = _build_vrm_collider_dict(
+									bone_name,
+									tail_offset,
+									collider_radius,
+									default_collider_visibility)
+								_merge_collider_if_missing(collider_data, tail_collider)
 
-	# FIXME: Hack to make collider visibility match collider window.
-	var ui_root = _get_ui_root()
-	var ui_collider_window = ui_root.get_node_or_null("%SettingsWindow_Colliders")
 	for k in collider_data:
-		k["visible"] = ui_collider_window.visible
+		if k is Dictionary:
+			if not (k.get("visible") is bool):
+				k["visible"] = default_collider_visibility
+			if not (k.get("enabled") is bool):
+				k["enabled"] = true
 
 	# Force initial T-Pose.
 	var skel : Skeleton3D = get_skeleton()
+	if not skel:
+		reinit_mods()
+		push_error("Failed to load VRM: ", path, " (no skeleton found)")
+		_force_update_ui()
+		return false
 	skel.reset_bone_poses()
 
 	set_colliders(collider_data)
@@ -735,11 +835,15 @@ func get_controller():
 
 ## Get the saved user data directory. When running in the editor, this will be
 ## the "Saved" directory under the project. For running outside the editor, it
-## will be the "Saved" directory under the same directory as the binary.
+## will be the "Saved" directory under the same directory as the binary (or
+## next to the .app on macOS).
 static func get_saved_location() -> String:
 	if OS.has_feature("editor"):
 		return "res://Saved"
-	return OS.get_executable_path().get_base_dir().path_join("Saved")
+	var base_dir : String = OS.get_executable_path().get_base_dir()
+	if OS.has_feature("macos") and base_dir.ends_with("Contents/MacOS"):
+		base_dir = base_dir.get_base_dir().get_base_dir().get_base_dir()
+	return base_dir.path_join("Saved")
 
 ## Get the config directory. Will default to the user data directory unless
 ## overridden by environment variable.
@@ -754,7 +858,12 @@ static func get_sample_location() -> String:
 	var env_path : String = OS.get_environment("SNEKSTUDIO_SAMPLE_PATH")
 	if env_path != "":
 		return ProjectSettings.localize_path(env_path)
-	return "res://SampleModels"
+	if OS.has_feature("editor"):
+		return "res://SampleModels"
+	var base_dir : String = OS.get_executable_path().get_base_dir()
+	if OS.has_feature("macos") and base_dir.ends_with("Contents/MacOS"):
+		base_dir = base_dir.get_base_dir().get_base_dir().get_base_dir()
+	return base_dir.path_join("SampleModels")
 
 ## Get the cache location. Mainly this is where Python gets unpacked to.
 ## Defaults to saved user data directory unless overridden.

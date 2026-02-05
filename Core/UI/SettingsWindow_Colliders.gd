@@ -22,13 +22,19 @@ func update_from_app():
 	var app = _get_app_root()
 	var colliders = app.get_colliders()
 	var skeleton : Skeleton3D = app.get_skeleton()
-	
-	# FIXME: Clear everything?
+
+	var selected_bone_name = _get_selected_bone()
+	var selected_collider_in_bone = _get_selected_collider_in_bone()
+
 	_tree_items_by_bone = {}
 	%ColliderTree.clear()
 	var root = %ColliderTree.create_item()
 	%ColliderTree.hide_root = true
 	_root_item = root
+
+	if not skeleton:
+		_update_sliders()
+		return
 	
 	# Create tree items for all bones.
 	for bone_index in skeleton.get_bone_count():
@@ -40,6 +46,18 @@ func update_from_app():
 	# Create collider entries.
 	for collider in colliders:
 		_add_collider(collider)
+
+	if selected_bone_name in _tree_items_by_bone:
+		var selected_bone_item : TreeItem = _tree_items_by_bone[selected_bone_name]
+		if selected_collider_in_bone == null:
+			selected_bone_item.select(0)
+		else:
+			var child_count = selected_bone_item.get_child_count()
+			if child_count > 0:
+				var clamped_index = mini(selected_collider_in_bone, child_count - 1)
+				selected_bone_item.get_child(clamped_index).select(0)
+			else:
+				selected_bone_item.select(0)
 
 	_update_sliders()
 

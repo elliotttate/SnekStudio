@@ -32,8 +32,11 @@ func _ready():
 	# Add a directory with the same path, but relative to the binary. This will
 	# let runtime-loaded files override internal files.
 	if local_dir_objects.begins_with("res://"):
+		var _base_dir = OS.get_executable_path().get_base_dir()
+		if OS.has_feature("macos") and _base_dir.ends_with("Contents/MacOS"):
+			_base_dir = _base_dir.get_base_dir().get_base_dir().get_base_dir()
 		folders_with_throwables.append(
-			OS.get_executable_path().get_base_dir().path_join(
+			_base_dir.path_join(
 				local_dir_objects.substr(len("res://"))))
 	
 	# Search those directories for any throwable objects, and load them.
@@ -74,6 +77,8 @@ func throw_random_object():
 	var bit_scene_path = selected_throwables.pick_random()
 	
 	var executable_path : String = OS.get_executable_path().get_base_dir()
+	if OS.has_feature("macos") and executable_path.ends_with("Contents/MacOS"):
+		executable_path = executable_path.get_base_dir().get_base_dir().get_base_dir()
 	if bit_scene_path.begins_with(executable_path):
 		bit_scene_path = bit_scene_path.substr(len(executable_path) + 1)
 	
@@ -92,10 +97,12 @@ func add_head_impact_rotation(rot : Quaternion):
 func _process(delta):
 	
 	var skel = get_skeleton()
-	
-	var head_index = get_skeleton().find_bone("Head")
-	var neck_index = get_skeleton().find_bone("Neck")
-	var chest_index = get_skeleton().find_bone("Chest")
+	if not skel:
+		return
+
+	var head_index = skel.find_bone("Head")
+	var neck_index = skel.find_bone("Neck")
+	var chest_index = skel.find_bone("Chest")
 
 	var current_rotation
 	

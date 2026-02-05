@@ -334,6 +334,7 @@ func _serialize_window() -> Dictionary:
 
 	var subwindow: Dictionary = {
 		"popped_out": popped_out,
+		"visible": visible,
 		"embed_window_pos": [embed_window_pos.x, embed_window_pos.y],
 		"embed_window_size": [embed_window_size.x, embed_window_size.y],
 		"popout_window_pos": [popout_window_pos.x, popout_window_pos.y],
@@ -367,7 +368,14 @@ func _deserialize_window(subwindow_dict: Dictionary) -> void:
 	if settings is Dictionary:
 		deserialize_window(settings)
 
-#endregion
+	var should_be_visible = subwindow_dict.get("visible")
+	if should_be_visible is bool:
+		if should_be_visible:
+			show_window()
+		else:
+			close_window()
+
+	#endregion
 
 # -----------------------------------------------------------------------------
 # Window state

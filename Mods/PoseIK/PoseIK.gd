@@ -13,6 +13,16 @@ var hack_reset_shoulders_every_frame : bool = true
 var hip_adjustment_speed : float = 1.0
 var head_vertical_offset : float = -0.2
 var hips_vertical_blend_speed : float = 6.0
+var auto_adjust_model_to_head : bool = true
+
+var arm_pole_distance_x : float = 10.0
+var arm_pole_distance_y : float = 5.0
+var arm_pole_distance_z : float = 10.0
+var arm_cross_body_compensation_scale : float = 3.0
+var arm_below_offset : float = 0.25
+var arm_below_scale : float = 1.0
+var arm_lowered_pole_push_distance : float = 100.0
+var shoulder_raise_scale : float = 2.0
 
 # FIXME: This should be a dictionary.
 var _ikchains_dict : Dictionary = {
@@ -191,6 +201,42 @@ func _ready() -> void:
 	add_tracked_setting(
 		"hip_adjustment_speed", "Hip Adjustment Speed", { "min" : 0.0, "max" : 10.0 },
 		"advanced")
+	add_tracked_setting(
+		"auto_adjust_model_to_head", "Auto adjust model to head", {},
+		"advanced")
+
+	add_tracked_setting(
+		"arm_pole_distance_x", "Arm pole distance X",
+		{ "min" : 0.0, "max" : 50.0 },
+		"advanced")
+	add_tracked_setting(
+		"arm_pole_distance_y", "Arm pole distance Y",
+		{ "min" : 0.0, "max" : 50.0 },
+		"advanced")
+	add_tracked_setting(
+		"arm_pole_distance_z", "Arm pole distance Z",
+		{ "min" : 0.0, "max" : 50.0 },
+		"advanced")
+	add_tracked_setting(
+		"arm_cross_body_compensation_scale", "Arm cross-body compensation",
+		{ "min" : 0.0, "max" : 10.0 },
+		"advanced")
+	add_tracked_setting(
+		"arm_below_offset", "Arm-below offset",
+		{ "min" : -2.0, "max" : 2.0 },
+		"advanced")
+	add_tracked_setting(
+		"arm_below_scale", "Arm-below scale",
+		{ "min" : 0.0, "max" : 10.0 },
+		"advanced")
+	add_tracked_setting(
+		"arm_lowered_pole_push_distance", "Arm lowered pole push distance",
+		{ "min" : 0.0, "max" : 200.0 },
+		"advanced")
+	add_tracked_setting(
+		"shoulder_raise_scale", "Shoulder raise scale",
+		{ "min" : 0.0, "max" : 10.0 },
+		"advanced")
 
 	_reinit()
 
@@ -271,6 +317,8 @@ func _process(delta : float) -> void:
 	var tracker_dict : Dictionary = get_global_mod_data("trackers")
 	var skel : Skeleton3D = get_skeleton()
 	var model_root : Node3D = get_model()
+	if not skel or not model_root:
+		return
 
 	# ---------------------------------------------------------------------------------------------
 	# Update this mod's tracker instances
@@ -292,12 +340,11 @@ func _process(delta : float) -> void:
 		if bone_index != -1:
 			skel.reset_bone_pose(bone_index)
 
-	# FIXME: Hack.
 	# This just moves the body based on the head position.
 	var head_pos = $Head.transform.origin
 	var model_pos = model_root.transform.origin
 	
-	if true: # FIXME: ???????
+	if auto_adjust_model_to_head:
 		model_root.transform.origin = model_pos.lerp(head_pos, delta * hip_adjustment_speed)
 		#model_root.transform.origin = head_pos
 		#model_root.transform.origin.y = model_y 
@@ -308,8 +355,6 @@ func _process(delta : float) -> void:
 			get_skeleton().find_bone("Head"))
 		#print(head_rest_transform.origin.y)
 		
-		# FIXME: Hard-coded fudge factor.
-		# FIXME: Why can't we just map this directly again? It looks like we're shrugging when the arms get set up wrong or something.
 		model_root.transform.origin.y = lerp(
 			model_pos.y, head_pos.y - head_rest_transform.origin.y + head_vertical_offset,
 			clamp(hips_vertical_blend_speed * delta, 0.0, 1.0))
@@ -318,9 +363,9 @@ func _process(delta : float) -> void:
 	# IK stuff starts here
 
 	# Arm IK.
-	var x_pole_dist = 10.0
-	var z_pole_dist = 10.0
-	var y_pole_dist = 5.0
+	var x_pole_dist = arm_pole_distance_x
+	var z_pole_dist = arm_pole_distance_z
+	var y_pole_dist = arm_pole_distance_y
 
 	for chain_name in ["arm_left", "arm_right"]:
 
@@ -361,7 +406,7 @@ func _process(delta : float) -> void:
 					if tracker_local_chest.origin.y > shoulder_y:
 						#print(tracker_local_chest.origin.y - shoulder_y)
 						skel.set_bone_pose_rotation(shoulder_bone_index,
-							Quaternion(Vector3(0.0, 0.0, 1.0), (tracker_local_chest.origin.y - shoulder_y) * 2.0 * rotation_scale) *
+							Quaternion(Vector3(0.0, 0.0, 1.0), (tracker_local_chest.origin.y - shoulder_y) * shoulder_raise_scale * rotation_scale) *
 							skel.get_bone_rest(shoulder_bone_index).basis.get_rotation_quaternion())
 
 		var pole_target_y = -y_pole_dist
@@ -370,21 +415,19 @@ func _process(delta : float) -> void:
 		# Rotate pole target upwards when the arm reaches across the
 		# chest.
 		if (tracker_local_position.origin.x - base_bone_position.x) * compensation_alpha_scale < 0:
-			var alpha = -(tracker_local_position.origin.x - base_bone_position.x) * 3.0 * compensation_alpha_scale
+			var alpha = -(tracker_local_position.origin.x - base_bone_position.x) * arm_cross_body_compensation_scale * compensation_alpha_scale
 			#print(alpha)
 			pole_target_y = lerp(-y_pole_dist, 0.0, alpha)
 			pole_target_z = lerp(-z_pole_dist, 0.0, alpha)
 		
 		# Move pole target backwards when the arm is lowered.
 		#
-		# FIXME: Hardcoded values.
-		var arm_below_factor = (tracker_local_position.origin.y - base_bone_position.y) + 0.25
-		arm_below_factor *= 1.0
+		var arm_below_factor = (tracker_local_position.origin.y - base_bone_position.y) + arm_below_offset
+		arm_below_factor *= arm_below_scale
 		if arm_below_factor < 0.0:
 			var alpha = arm_below_factor
-			# FIXME: Hardcoded values.
-			pole_target_z = lerp(pole_target_z, 100.0, alpha)
-			pole_target_x = lerp(pole_target_x, 100.0 * compensation_alpha_scale, alpha)
+			pole_target_z = lerp(pole_target_z, arm_lowered_pole_push_distance, alpha)
+			pole_target_x = lerp(pole_target_x, arm_lowered_pole_push_distance * compensation_alpha_scale, alpha)
 
 		
 		_ikchains_dict[chain_name].pole_direction_target = Vector3(
@@ -425,6 +468,9 @@ func _setup_ik_chains():
 
 	_clear_ik_chains()
 
+	if not get_skeleton():
+		return
+
 	var chain_spine : PoseIK_IKChain = PoseIK_IKChain.new()
 	chain_spine.skeleton = get_skeleton()
 	chain_spine.base_bone = "Hips"
@@ -444,9 +490,9 @@ func _setup_ik_chains():
 
 	_ikchains_dict["spine"] = chain_spine
 
-	var x_pole_dist = 10.0
-	var z_pole_dist = 10.0
-	var y_pole_dist = 5.0
+	var x_pole_dist = arm_pole_distance_x
+	var z_pole_dist = arm_pole_distance_z
+	var y_pole_dist = arm_pole_distance_y
 	
 	var arm_rotation_axis = Vector3(0.0, 1.0, 0.0).normalized()
 

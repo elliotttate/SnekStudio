@@ -34,8 +34,10 @@ static func get_file_list(path):
 	if path.is_absolute_path():
 		paths_to_search.append(path)
 	else:
-		paths_to_search.append(
-			OS.get_executable_path().get_base_dir().path_join(path))
+		var _base_dir = OS.get_executable_path().get_base_dir()
+		if OS.has_feature("macos") and _base_dir.ends_with("Contents/MacOS"):
+			_base_dir = _base_dir.get_base_dir().get_base_dir().get_base_dir()
+		paths_to_search.append(_base_dir.path_join(path))
 		paths_to_search.append("res://".path_join(path))
 
 	for path_to_search in paths_to_search:
@@ -56,22 +58,6 @@ static func get_file_list(path):
 	for pack_file in pack_files_added:
 		if pack_file.get_base_dir() == path:
 			out_list.append(pack_file)
-	
-	# FIXME: Remove this.
-	#var manifest_file : FileAccess = FileAccess.open("res://file_manifest.txt", FileAccess.READ)
-	#var manifest_contents = manifest_file.get_as_text()
-	#var manifest_lines = manifest_contents.split("\n")
-	#for line in manifest_lines:
-		#
-		#line = OS.get_executable_path().get_base_dir().path_join(line)
-		#
-		#print("path:     ", path)
-		#print("line:     ", line)
-		#print("base_dir: ", line.get_base_dir())
-		#if line.get_base_dir() == path:
-			#var file_name_to_add = line.get_file()
-			#if not line in out_list:
-				#out_list.append(line.get_file())
 
 	return out_list
 	
@@ -95,15 +81,5 @@ static func get_directory_list(path):
 	for pack_dir in pack_directories_added:
 		if pack_dir.get_base_dir() == path:
 			out_list.append(pack_dir)
-	
-	# FIXME: Remove this.
-	#var manifest_file : FileAccess = FileAccess.open("res://file_manifest.txt", FileAccess.READ)
-	#var manifest_contents = manifest_file.get_as_text()
-	#var manifest_lines = manifest_contents.split("\n")
-	#for line in manifest_lines:
-		#if line.get_base_dir().get_base_dir() == path:
-			#var dir_name_to_append = line.get_base_dir().get_file()
-			#if not dir_name_to_append in out_list:
-				#out_list.append(dir_name_to_append)
 
 	return out_list

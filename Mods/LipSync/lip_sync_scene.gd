@@ -118,6 +118,16 @@ func _process(_delta : float):
 	# Always merge at the end.
 	blendshapes.merge(mediapipe_vals, true)
 
+func scene_shutdown():
+	if engine and engine._player:
+		var player = engine._player
+		player.stop()
+		player.stream = null
+		# Free immediately so the playback destructor runs while AudioServer is alive.
+		if player.get_parent():
+			player.get_parent().remove_child(player)
+		player.free()
+
 func check_configuration() -> PackedStringArray:
 	var errors : PackedStringArray = []
 

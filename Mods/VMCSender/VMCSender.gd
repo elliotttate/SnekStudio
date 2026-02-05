@@ -39,6 +39,8 @@ func _ready() -> void:
 
 func _physics_process(delta: float) -> void:
 	var skel : Skeleton3D = get_skeleton()
+	if not skel:
+		return
 
 	#for bone_index in range(0, skel.get_bone_count()):
 	for bone_name in _humanoid_bone_list:

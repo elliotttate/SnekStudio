@@ -7,6 +7,7 @@ var shared_buffer_hands : SharedTrackingBuffer = null
 var shared_memory_path_face : String = ""
 var shared_memory_path_hands : String = ""
 var native_tracker_pid : int = -1
+var native_tracker_started_via_python : bool = false
 var _using_native_hands : bool = false
 
 # NEW tracker stuff.
@@ -75,8 +76,8 @@ var head_position_smoothing : float = 2.0
 var hand_confidence_time_threshold = 0.0
 var hand_count_change_time_threshold = 0.0
 
-var hand_rotation_smoothing : float = 1.0
-var hand_position_smoothing : float = 1.0
+var hand_rotation_smoothing : float = 1.6
+var hand_position_smoothing : float = 1.9
 
 var hand_position_scale : Vector3 = Vector3(7.0, 7.0, 3.5)
 var hand_position_offset : Vector3 = Vector3(0.0, -0.14, 0.0)
@@ -92,7 +93,7 @@ var head_origin_multiplier : Vector3 = Vector3(-1.0, 1.0, 1.0)
 var head_quat_multiplier_y : float = -1.0
 var head_quat_multiplier_z : float = -1.0
 var right_hand_landmark_axis_multiplier : Vector3 = Vector3(-1.0, -1.0, -1.0)
-var hand_landmark_smoothing : float = 0.75
+var hand_landmark_smoothing : float = 0.55
 
 # Tracker watchdog (restart on stale data).
 const TRACKER_RESTART_GRACE_MS := 5000
@@ -110,6 +111,13 @@ var last_packet_received = null
 
 # What we should show in the new error/warning reporting.
 var _current_error_to_show : String = ""
+var _runtime_backend_face : String = "Unknown"
+var _runtime_backend_hands : String = "Unknown"
+const NATIVE_HANDS_STARTUP_TIMEOUT_MS := 2500
+const NATIVE_HANDS_STALE_TIMEOUT_MS := 1500
+var _native_hands_start_time_ms : int = 0
+var _native_hands_last_packet_time_ms : int = 0
+var _native_hands_has_received_packet : bool = false
 
 #region Standard Interface Implementation
 
@@ -312,9 +320,14 @@ func check_configuration() -> PackedStringArray:
 		errors.append("No PoseIK module detected after MediaPipeController. This is required to pose the model based on the MediaPipeController tracker data.")
 
 	if prefer_native_hands and OS.get_name() == "macOS":
-		var global_path = ProjectSettings.globalize_path(native_hands_binary_path)
-		if not FileAccess.file_exists(global_path):
-			errors.append("Native hands binary not found: " + global_path)
+		var resolved_path = _resolve_native_hands_binary_path()
+		if resolved_path == "":
+			var checked_paths : PackedStringArray = []
+			for candidate in _get_native_hands_binary_candidates():
+				for candidate_path in _get_native_hands_search_paths_for_candidate(candidate):
+					if not checked_paths.has(candidate_path):
+						checked_paths.append(candidate_path)
+			errors.append("Native hands binary not found. Checked: " + _join_string_list(checked_paths))
 
 	return errors
 
@@ -325,11 +338,84 @@ func save_before(_settings_current: Dictionary):
 static func _vec3_to_array(vec : Vector3):
 	return [vec[0], vec[1], vec[2]]
 
+func _get_native_hands_binary_candidates() -> PackedStringArray:
+	var candidates : PackedStringArray = []
+	var configured_path = native_hands_binary_path.strip_edges()
+	if configured_path != "":
+		candidates.append(configured_path)
+
+	# Keep MediaPipe Metal first, then Vision as a fallback.
+	var defaults : PackedStringArray = [
+		"res://NativeTrackers/MediaPipeMetalTracker/bin/SnekMediaPipeMetalTracker",
+		"res://NativeTrackers/MacVisionTracker/bin/SnekVisionTracker"
+	]
+	for candidate in defaults:
+		if not candidates.has(candidate):
+			candidates.append(candidate)
+
+	return candidates
+
+func _get_native_hands_search_paths_for_candidate(candidate : String) -> PackedStringArray:
+	var search_paths : PackedStringArray = []
+	var normalized = candidate.strip_edges()
+	if normalized == "":
+		return search_paths
+
+	var candidate_is_res = normalized.begins_with("res://")
+	if not candidate_is_res:
+		search_paths.append(normalized)
+
+	var globalized_path = ProjectSettings.globalize_path(normalized)
+	if globalized_path != "" and not search_paths.has(globalized_path):
+		search_paths.append(globalized_path)
+
+	var relative_to_res = normalized
+	if candidate_is_res:
+		relative_to_res = normalized.substr(6)
+	if relative_to_res != "":
+		var resources_dir = OS.get_executable_path().get_base_dir().path_join("../Resources")
+		var app_bundle_path = resources_dir.path_join(relative_to_res)
+		if not search_paths.has(app_bundle_path):
+			search_paths.append(app_bundle_path)
+
+	return search_paths
+
+func _resolve_native_hands_binary_path() -> String:
+	for candidate in _get_native_hands_binary_candidates():
+		for candidate_path in _get_native_hands_search_paths_for_candidate(candidate):
+			if candidate_path.begins_with("res://"):
+				continue
+			if FileAccess.file_exists(candidate_path):
+				return candidate_path
+	return ""
+
+func _join_string_list(values : PackedStringArray) -> String:
+	var output = ""
+	for i in range(values.size()):
+		if i > 0:
+			output += ", "
+		output += values[i]
+	return output
+
 func _get_effective_min_hand_interval_ms() -> int:
 	var interval_ms = min_hand_interval_ms
 	if prioritize_hand_latency:
 		interval_ms = mini(interval_ms, 8)
 	return maxi(interval_ms, 1)
+
+func _get_effective_min_face_interval_ms() -> int:
+	var interval_ms = min_face_interval_ms
+	if prioritize_hand_latency and hand_tracking_enabed:
+		# Free up tracker time for hand updates by reducing face update rate.
+		interval_ms = maxi(interval_ms, 66)
+	return maxi(interval_ms, 0)
+
+func _get_effective_hand_input_scale() -> float:
+	var input_scale = hand_input_scale
+	if prioritize_hand_latency and hand_tracking_enabed:
+		# Slight downscale improves hand throughput with minimal quality loss.
+		input_scale = minf(input_scale, 0.75)
+	return clampf(input_scale, 0.25, 1.0)
 
 func _get_effective_hand_confidence_time_threshold() -> float:
 	var threshold = hand_confidence_time_threshold
@@ -346,20 +432,22 @@ func _get_effective_hand_count_change_time_threshold() -> float:
 func _get_effective_hand_position_smoothing() -> float:
 	var smoothing = hand_position_smoothing
 	if prioritize_hand_latency:
-		smoothing = minf(smoothing, 1.5)
+		# Keep hand motion stable during fast tracking mode.
+		smoothing = clampf(smoothing, 1.6, 3.5)
 	return maxf(smoothing, 0.01)
 
 func _get_effective_hand_rotation_smoothing() -> float:
 	var smoothing = hand_rotation_smoothing
 	if prioritize_hand_latency:
-		smoothing = minf(smoothing, 1.25)
+		smoothing = clampf(smoothing, 1.4, 3.0)
 	return maxf(smoothing, 0.01)
 
 func _get_effective_hand_landmark_smoothing() -> float:
 	var smoothing = hand_landmark_smoothing
 	if prioritize_hand_latency:
-		smoothing = maxf(smoothing, 0.75)
-	return clampf(smoothing, 0.0, 1.0)
+		# This is a lerp alpha (higher = snappier, lower = smoother).
+		smoothing = minf(smoothing, 0.60)
+	return clampf(smoothing, 0.05, 1.0)
 
 func _get_effective_hand_score_exponent() -> float:
 	var exponent = hand_score_exponent
@@ -389,6 +477,8 @@ func load_after(_settings_old : Dictionary, _settings_new : Dictionary):
 	_reinit()
 
 func scene_init():
+	_runtime_backend_face = "Unknown"
+	_runtime_backend_hands = "Unknown"
 
 	_start_process()
 	_tracker_start_time_ms = Time.get_ticks_msec()
@@ -524,9 +614,11 @@ func _scan_video_devices():
 
 func _start_tracker():
 	var enable_python_hands = hand_tracking_enabed and (not _using_native_hands)
+	var effective_min_face_interval_ms = _get_effective_min_face_interval_ms()
 	var effective_confidence_time_threshold = _get_effective_hand_confidence_time_threshold()
 	var effective_hand_count_change_threshold = _get_effective_hand_count_change_time_threshold()
 	var effective_min_hand_interval_ms = _get_effective_min_hand_interval_ms()
+	var effective_hand_input_scale = _get_effective_hand_input_scale()
 
 	tracker_python_process.call_rpc_async(
 		"set_shared_memory_path", [shared_memory_path_face])
@@ -555,11 +647,22 @@ func _start_tracker():
 			"hand_position_offset" : _vec3_to_array(hand_position_offset),
 			"hand_to_head_scale"   : hand_to_head_scale,
 			"use_gpu_delegate"     : use_gpu_delegate,
-			"hand_input_scale"     : hand_input_scale,
-			"min_face_interval_ms" : min_face_interval_ms,
+			"hand_input_scale"     : effective_hand_input_scale,
+			"min_face_interval_ms" : effective_min_face_interval_ms,
 			"min_hand_interval_ms" : effective_min_hand_interval_ms,
 			"enable_hand_tracking" : enable_python_hands
 		}])
+
+	print_log([
+		"Tracker perf settings - Face interval: ",
+		effective_min_face_interval_ms,
+		" ms, Hand interval: ",
+		effective_min_hand_interval_ms,
+		" ms, Hand scale: ",
+		effective_hand_input_scale,
+		", Native hands: ",
+		_using_native_hands
+	])
 
 	tracker_python_process.call_rpc_async(
 		"start_tracker", [])
@@ -572,9 +675,11 @@ func _stop_tracker():
 	set_status("Stopped")
 
 func _send_settings_to_tracker():
+	var effective_min_face_interval_ms = _get_effective_min_face_interval_ms()
 	var effective_confidence_time_threshold = _get_effective_hand_confidence_time_threshold()
 	var effective_hand_count_change_threshold = _get_effective_hand_count_change_time_threshold()
 	var effective_min_hand_interval_ms = _get_effective_min_hand_interval_ms()
+	var effective_hand_input_scale = _get_effective_hand_input_scale()
 
 	# Don't send these if the tracker process isn't running. We'll send them
 	# after it starts, instead (called in _start_process).
@@ -611,8 +716,8 @@ func _send_settings_to_tracker():
 			"hand_position_offset" : _vec3_to_array(hand_position_offset),
 			"hand_to_head_scale"   : hand_to_head_scale,
 			"use_gpu_delegate"     : use_gpu_delegate,
-			"hand_input_scale"     : hand_input_scale,
-			"min_face_interval_ms" : min_face_interval_ms,
+			"hand_input_scale"     : effective_hand_input_scale,
+			"min_face_interval_ms" : effective_min_face_interval_ms,
 			"min_hand_interval_ms" : effective_min_hand_interval_ms,
 			"enable_hand_tracking" : enable_python_hands
 		}])
@@ -690,10 +795,42 @@ static func _mirror_parsed_data(parsed_data : Dictionary) -> Dictionary:
 
 	return new_parsed_data
 
+func _parse_runtime_backend_status(status_text : String) -> void:
+	var prefix = "Runtime backend:"
+	if not status_text.begins_with(prefix):
+		return
+
+	var status_data = status_text.substr(prefix.length()).strip_edges()
+	for token in status_data.split(" "):
+		var lower_token = token.to_lower().strip_edges()
+		if lower_token.begins_with("face="):
+			_runtime_backend_face = token.substr(5).to_upper()
+		elif lower_token.begins_with("hands="):
+			_runtime_backend_hands = token.substr(6).to_upper()
+
+func _get_runtime_backend_status_string() -> String:
+	var face_backend = _runtime_backend_face
+	if face_backend == "":
+		face_backend = "Unknown"
+
+	var hands_backend = _runtime_backend_hands
+	if _using_native_hands:
+		hands_backend = "Native"
+	elif not hand_tracking_enabed:
+		hands_backend = "Off"
+	elif hands_backend == "":
+		hands_backend = "Unknown"
+
+	return "Face=" + face_backend + ", Hands=" + hands_backend
+
 func _process_single_packet(delta : float, parsed_data : Dictionary):
 
 	if "status" in parsed_data:
-		set_status(parsed_data["status"])
+		var status_text : String = str(parsed_data["status"])
+		_parse_runtime_backend_status(status_text)
+		if status_text.begins_with("Runtime backend:") or status_text.begins_with("Perf:"):
+			print_log(["Tracker ", status_text])
+		set_status(status_text + " [" + _get_runtime_backend_status_string() + "]")
 		return
 
 	if "error" in parsed_data:
@@ -701,7 +838,7 @@ func _process_single_packet(delta : float, parsed_data : Dictionary):
 		set_status(_current_error_to_show)
 		return
 
-	set_status("Receiving tracker data")
+	set_status("Receiving tracker data [" + _get_runtime_backend_status_string() + "]")
 
 	# -----------------
 	if mirror_mode:
@@ -765,6 +902,11 @@ func _process_new_packets(delta):
 	var hands_data : Dictionary = {}
 	if _using_native_hands and shared_buffer_hands:
 		hands_data = shared_buffer_hands.read_latest_frame()
+		if hands_data != {}:
+			_native_hands_last_packet_time_ms = Time.get_ticks_msec()
+			if not _native_hands_has_received_packet:
+				_native_hands_has_received_packet = true
+				print_log(["Native hands tracker is live."])
 
 	var combined : Dictionary = {}
 	if face_data != {}:
@@ -812,6 +954,9 @@ func _stop_process():
 
 func _start_native_hands():
 	_using_native_hands = false
+	_native_hands_start_time_ms = 0
+	_native_hands_last_packet_time_ms = 0
+	_native_hands_has_received_packet = false
 
 	if not prefer_native_hands:
 		return
@@ -820,16 +965,24 @@ func _start_native_hands():
 	if OS.get_name() != "macOS":
 		return
 
-	var global_path = ProjectSettings.globalize_path(native_hands_binary_path)
-	if not FileAccess.file_exists(global_path):
-		print_log(["Native hands binary not found: ", global_path])
+	var resolved_binary_path = _resolve_native_hands_binary_path()
+	if resolved_binary_path == "":
+		var checked_paths : PackedStringArray = []
+		for candidate in _get_native_hands_binary_candidates():
+			for candidate_path in _get_native_hands_search_paths_for_candidate(candidate):
+				if not checked_paths.has(candidate_path):
+					checked_paths.append(candidate_path)
+		print_log(["Native hands binary not found. Checked: ", _join_string_list(checked_paths)])
 		return
+	var global_path = resolved_binary_path
+	print_log(["Native hands binary selected: ", global_path])
 
 	if native_tracker_pid != -1:
 		_stop_native_hands()
 
 	var model_path = ProjectSettings.globalize_path("res://Mods/MediaPipe/_tracker/Project/hand_landmarker.task")
 	var effective_min_hand_interval_ms = _get_effective_min_hand_interval_ms()
+	var is_vision_binary = resolved_binary_path.to_lower().contains("vision")
 	var args : Array = [
 		"--shm-path", shared_memory_path_hands,
 		"--model", model_path,
@@ -844,24 +997,78 @@ func _start_native_hands():
 		if video_device[0] in _devices_by_list_entry:
 			var actual_device_data = _devices_by_list_entry[video_device[0]]
 			video_device_index_to_use = int(actual_device_data["index"])
+	if is_vision_binary:
+		# Vision helper uses AVFoundation's own device ordering, which does
+		# not match cv2_enumerate_cameras indices from the Python path.
+		# Let it pick default camera to avoid selecting a dead stream.
+		video_device_index_to_use = -1
 	args.append("--device")
 	args.append(str(video_device_index_to_use))
 
-	var is_vision_binary = native_hands_binary_path.to_lower().contains("vision")
 	if is_vision_binary and effective_min_hand_interval_ms > 0:
 		var fps_val = 1000.0 / float(effective_min_hand_interval_ms)
 		args.append("--fps")
 		args.append(str(fps_val))
-	native_tracker_pid = OS.create_process(global_path, args, false)
+
+	native_tracker_started_via_python = false
+	native_tracker_pid = -1
+	if tracker_python_process and tracker_python_process.get_status() == KiriPythonWrapperInstance.KiriPythonWrapperStatus.STATUS_RUNNING:
+		var started_pid = tracker_python_process.call_rpc_sync(
+			"start_native_helper_process", [global_path, args])
+		if started_pid is int:
+			native_tracker_pid = int(started_pid)
+		if native_tracker_pid != -1:
+			native_tracker_started_via_python = true
+			print_log(["Native hands tracker launched via Python wrapper. PID: ", native_tracker_pid])
+		else:
+			print_log(["Native hands launch via Python wrapper failed, trying direct spawn."])
+
+	if native_tracker_pid == -1:
+		native_tracker_pid = OS.create_process(global_path, args, false)
+
 	if native_tracker_pid != -1:
 		_using_native_hands = true
-		print_log(["Native hands tracker started. PID: ", native_tracker_pid])
+		_native_hands_start_time_ms = Time.get_ticks_msec()
+		_native_hands_last_packet_time_ms = _native_hands_start_time_ms
+		_native_hands_has_received_packet = false
+		print_log(["Native hands tracker started. PID: ", native_tracker_pid, " Binary: ", global_path])
+	else:
+		print_log(["Failed to start native hands tracker binary: ", global_path])
 
 func _stop_native_hands():
-	if native_tracker_pid != -1:
+	if native_tracker_pid != -1 and native_tracker_started_via_python:
+		if tracker_python_process and tracker_python_process.get_status() == KiriPythonWrapperInstance.KiriPythonWrapperStatus.STATUS_RUNNING:
+			tracker_python_process.call_rpc_sync("stop_native_helper_process", [])
+		native_tracker_pid = -1
+	elif native_tracker_pid != -1:
 		OS.kill(native_tracker_pid)
 		native_tracker_pid = -1
+	native_tracker_started_via_python = false
 	_using_native_hands = false
+	_native_hands_start_time_ms = 0
+	_native_hands_last_packet_time_ms = 0
+	_native_hands_has_received_packet = false
+
+func _fallback_to_python_hands(reason : String):
+	if not _using_native_hands:
+		return
+	print_log(["Native hands fallback to Python hands: ", reason])
+	set_status("Native hands unavailable, falling back to Python hands")
+	_stop_native_hands()
+	_send_settings_to_tracker()
+
+func _maybe_fallback_from_native_hands():
+	if not _using_native_hands:
+		return
+	var now = Time.get_ticks_msec()
+	if _native_hands_start_time_ms == 0:
+		_native_hands_start_time_ms = now
+		_native_hands_last_packet_time_ms = now
+	if not _native_hands_has_received_packet:
+		if now - _native_hands_start_time_ms > NATIVE_HANDS_STARTUP_TIMEOUT_MS:
+			_fallback_to_python_hands("no frames received after startup")
+	elif now - _native_hands_last_packet_time_ms > NATIVE_HANDS_STALE_TIMEOUT_MS:
+		_fallback_to_python_hands("tracker stalled")
 
 func _process(delta):
 
@@ -892,6 +1099,7 @@ func _process(delta):
 	_maybe_restart_tracker()
 
 	_process_new_packets(delta)
+	_maybe_fallback_from_native_hands()
 
 	var delta_scale = delta * 60.0
 	if delta_scale > 1.0:
@@ -1119,6 +1327,14 @@ func _update_hand(hand, parsed_data, skel : Skeleton3D):
 	var mark_counter = 0
 
 	var which_hand = hand[0].to_lower()
+	var hand_score_key = "hand_" + which_hand + "_score"
+	var hand_score = 0.0
+	if parsed_data.has(hand_score_key):
+		hand_score = float(parsed_data[hand_score_key])
+	var landmark_interp = _get_effective_hand_landmark_smoothing()
+	# Low-confidence frames get additional smoothing to reduce fingertip jitter.
+	landmark_interp *= lerpf(0.45, 1.0, clampf(hand_score, 0.0, 1.0))
+	landmark_interp = clampf(landmark_interp, 0.05, 1.0)
 
 	var hand_landmark_rotation_to_use = hand[3]
 	var hand_landmarks = hand[1]
@@ -1149,13 +1365,13 @@ func _update_hand(hand, parsed_data, skel : Skeleton3D):
 			marker_original_local
 		var marker_new_worldspace = marker.get_parent().transform * marker_new_local
 		
-	#						marker.transform.origin = \
-	#							hand_landmark_rotation_to_use * \
-	#							(Vector3(mark[0], mark[1], mark[2]) * hand_landmark_position_multiplier)
+		#						marker.transform.origin = \
+		#							hand_landmark_rotation_to_use * \
+		#							(Vector3(mark[0], mark[1], mark[2]) * hand_landmark_position_multiplier)
 		marker.global_transform.origin = lerp( \
 			marker_old_worldspace, \
 			marker_new_worldspace, \
-			_get_effective_hand_landmark_smoothing())
+			landmark_interp)
 		
 		mark_counter += 1
 
@@ -1381,6 +1597,29 @@ func _update_hand_tracker(
 
 		target_origin = chest_transform_global_pose * tracker_in_chest_space
 
+		# Filter tiny jitter and clamp large outlier jumps.
+		var current_origin = tracker_ob.transform.origin
+		var target_delta = target_origin - current_origin
+		var target_delta_len = target_delta.length()
+
+		var jitter_deadzone = 0.005
+		if hand_score < 0.80:
+			jitter_deadzone = 0.008
+		if hand_score < 0.60:
+			jitter_deadzone = 0.012
+		if target_delta_len < jitter_deadzone:
+			target_origin = current_origin
+			target_delta = Vector3.ZERO
+			target_delta_len = 0.0
+
+		var max_step = 0.22
+		if hand_score < 0.85:
+			max_step = 0.14
+		if hand_score < 0.60:
+			max_step = 0.09
+		if target_delta_len > max_step and target_delta_len > 0.0:
+			target_origin = current_origin + (target_delta / target_delta_len) * max_step
+
 		var rotation_basis_array = parsed_data[hand_rotation_str]
 
 		var rotation_basis = Basis(
@@ -1418,21 +1657,30 @@ func _update_hand_tracker(
 #					new_rotation = reference_ob.transform.basis
 			
 		var lerp_scale = 1.0 / _get_effective_hand_position_smoothing()
+		var position_interp = hand_score * delta_scale * lerp_scale
+		position_interp *= lerpf(0.45, 1.0, clampf(hand_score, 0.0, 1.0))
+		position_interp = clampf(position_interp, 0.0, 1.0)
 		tracker_ob.transform.origin = tracker_ob.transform.origin.lerp(
 			target_origin,
-			hand_score * delta_scale * lerp_scale)
+			position_interp)
 		
 		# FIXME: Hardcoded SLERP speed. Make configurable.
+		var current_rotation_quat = tracker_ob.transform.basis.orthonormalized().get_rotation_quaternion()
+		var target_rotation_quat = new_rotation.get_rotation_quaternion()
+		var rotation_interp = (delta_scale / _get_effective_hand_rotation_smoothing())
+		rotation_interp *= lerpf(0.35, 1.0, clampf(hand_score, 0.0, 1.0))
+		rotation_interp = clampf(rotation_interp, 0.02, 1.0)
 		tracker_ob.transform.basis = Basis(
-			tracker_ob.transform.basis.orthonormalized().get_rotation_quaternion().slerp(
-			new_rotation, 1.0 / _get_effective_hand_rotation_smoothing())) # Basis(new_rotation.orthonormalized().get_rotation_quaternion())
+			current_rotation_quat.slerp(
+			target_rotation_quat, rotation_interp))
 		
 		var new_world_transform = tracker_ob.get_global_transform()
 		
 		# FIXME: Hardcoded smoothing value.
-		var basis_interp = 0.75
+		var basis_interp = 0.55 + (hand_score * 0.25)
 		if prioritize_hand_latency:
-			basis_interp = 1.0
+			basis_interp += 0.10
+		basis_interp = clampf(basis_interp, 0.05, 0.95)
 		var interped_transform = old_world_transform.interpolate_with(new_world_transform, basis_interp)
 		tracker_ob.global_transform.basis = interped_transform.basis
 

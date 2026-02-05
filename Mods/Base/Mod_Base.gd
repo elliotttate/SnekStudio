@@ -417,8 +417,11 @@ func get_files_in_directory(
 	# Add a directory with the same path, but relative to the binary. This will
 	# let runtime-loaded files override internal files.
 	if path.begins_with("res://"):
+		var _base_dir = OS.get_executable_path().get_base_dir()
+		if OS.has_feature("macos") and _base_dir.ends_with("Contents/MacOS"):
+			_base_dir = _base_dir.get_base_dir().get_base_dir().get_base_dir()
 		folders_to_search.append(
-			OS.get_executable_path().get_base_dir().path_join(
+			_base_dir.path_join(
 				path.substr(len("res://"))))
 	
 	var output_list = []

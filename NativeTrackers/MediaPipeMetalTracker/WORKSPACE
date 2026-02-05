@@ -1,0 +1,7 @@
+workspace(name = "snekstudio_mediapipe_metal")
+
+local_repository(
+    name = "mediapipe",
+    path = "third_party/mediapipe",
+)
+

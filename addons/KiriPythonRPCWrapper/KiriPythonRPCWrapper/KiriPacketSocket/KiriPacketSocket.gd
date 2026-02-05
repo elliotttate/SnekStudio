@@ -18,6 +18,7 @@ signal _worker_thread_should_continue
 
 var _new_connections_to_server : Array = []
 var _error_string : String = ""
+var _last_failure_log_ms : int = 0
 
 # This class exists in __init__.py, ported as the original Python. Any
 # functional changes to this should be reflected in that implementation as well.
@@ -140,10 +141,21 @@ func is_running():
 
 func _normal_communication_loop_iteration(sock : StreamPeer, address):
 
-	if sock.poll() != OK:
-		return FAILED
+	# Poll for network events. On some platforms this can return transient
+	# errors even when the connection is healthy, so we treat status as the
+	# source of truth.
+	var poll_err : int = sock.poll()
 
-	if sock.get_status() != StreamPeerTCP.STATUS_CONNECTED:
+	var status : int = sock.get_status()
+	if status == StreamPeerTCP.STATUS_CONNECTING:
+		return OK
+	# Treat STATUS_NONE as transient on macOS/Godot 4.6 (can appear even when
+	# the connection is otherwise fine). Only hard-fail on STATUS_ERROR.
+	if status == StreamPeerTCP.STATUS_ERROR:
+		_log_failure("status error poll_err=%d" % poll_err)
+		return FAILED
+	if status == StreamPeerTCP.STATUS_NONE and poll_err != OK:
+		_log_failure("status none poll_err=%d" % poll_err)
 		return FAILED
 
 	# Get new data.
@@ -152,6 +164,10 @@ func _normal_communication_loop_iteration(sock : StreamPeer, address):
 		var incoming_bytes = sock.get_data(available_bytes)
 		_packet_buffer.add_bytes(PackedByteArray(incoming_bytes[1]))
 		if incoming_bytes[0] != OK:
+			# Ignore transient read errors if we're still connected.
+			if status == StreamPeerTCP.STATUS_CONNECTED or status == StreamPeerTCP.STATUS_NONE:
+				return OK
+			_log_failure("read error=%d status=%d" % [incoming_bytes[0], status])
 			return FAILED
 
 	# Send all packets from queue.
@@ -162,9 +178,19 @@ func _normal_communication_loop_iteration(sock : StreamPeer, address):
 		sock.put_u8((len_to_send & 0x0000ff00) >> 8)
 		sock.put_u8((len_to_send & 0x00ff0000) >> 16)
 		sock.put_u8((len_to_send & 0xff000000) >> 24)
-		sock.put_data(next_outgoing_packet)
+		var send_err = sock.put_data(next_outgoing_packet)
+		if send_err != OK and status != StreamPeerTCP.STATUS_CONNECTED and status != StreamPeerTCP.STATUS_NONE:
+			_log_failure("send error=%d status=%d" % [send_err, status])
+			return FAILED
 
 	return OK
+
+func _log_failure(message: String) -> void:
+	var now = Time.get_ticks_msec()
+	if now - _last_failure_log_ms < 1000:
+		return
+	_last_failure_log_ms = now
+	print("KiriPacketSocket failure: ", message)
 
 func _client_thread_func(address):
 

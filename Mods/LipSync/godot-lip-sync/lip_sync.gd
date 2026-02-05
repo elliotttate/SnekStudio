@@ -441,6 +441,15 @@ func _ready() -> void:
 		# Start playing the microphone into the audio bus
 		_player.play()
 
+func _exit_tree() -> void:
+	if _player and is_instance_valid(_player):
+		_player.stop()
+		_player.stream = null
+		if _player.get_parent():
+			_player.get_parent().remove_child(_player)
+		_player.free()
+		_player = null
+
 # Process the lip-sync audio
 func _process(_delta: float) -> void:
 	# Calculate absolute energy
